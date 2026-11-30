@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { ZipArchive } from "archiver";
-import { sync, clean } from "./sync";
+import { sync, clean, parseSnapshotFilename } from "./sync";
 import { createLogger } from "./logger";
 import type { SyncFn, ZipCache, ApiGet, DownloadFile, MetaRecord, ArchiveBookmark, CreateAppOptions } from "./types";
 import { z } from "zod";
@@ -129,7 +129,7 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
     }
   }
   const rows = htmlFiles.map((f) => {
-    const name = f.replace(/-\d+\.html$/, "");
+    const name = parseSnapshotFilename(f)?.title ?? f;
     const bm = meta[f];
     const bmLink = bm
       ? `<a href="${esc(linkdingDisplayUrl ? `${linkdingDisplayUrl}/bookmarks?details=${bm.id}` : bm.url)}" target="_blank" style="color:${Colors.green}">#${bm.id}</a>`

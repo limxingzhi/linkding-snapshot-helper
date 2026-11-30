@@ -72,7 +72,7 @@ describe("Express server", () => {
 
     const res = await request(app).get("/");
     expect(res.text).toContain("https://github.com/limxingzhi/linkding-snapshot-helper");
-    expect(res.text).toContain("v1.2.3");
+    expect(res.text).toContain("version: 1.2.3");
 
     delete process.env.APP_VERSION;
   });

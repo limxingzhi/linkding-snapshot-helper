@@ -91,11 +91,11 @@ All endpoints are served under `BASE_PATH` when set (e.g. `GET /snapd/`, `GET /s
 1. On startup (unless `SYNC_ON_START=false`), queries the Linkding API for all bookmarks tagged `#Offline`
 2. For each bookmark, fetches its assets and filters for `asset_type == "snapshot"` (SingleFile uploads)
 3. When multiple snapshots exist, selects the newest one by `created_at`
-4. Downloads each snapshot as `<title>.html`, skipping files that already exist
-5. When a bookmark is renamed, downloads the new title's snapshot and keeps the old file on disk without treating it as the bookmark's active copy
+4. Downloads the newest snapshot as `<title>-<bookmarkId>-<assetId>.html`, skipping only when that exact file already exists
+5. Deletes any other snapshot for the same bookmark (older asset version or earlier title), keeping only the newest copy
 6. Serves the downloaded files via Express
 
-Syncs are idempotent: running `/sync` again only downloads new snapshots.
+Syncs are idempotent: running `/sync` again only downloads when a bookmark has a newer snapshot asset.
 
 ## Display URL overrides
 

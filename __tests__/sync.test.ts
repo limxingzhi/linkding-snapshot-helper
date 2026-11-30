@@ -113,7 +113,7 @@ describe("sync", () => {
 
     await runSync(bookmarks, assets, downloads);
 
-    const expectedFile = path.join(TMP, "My Page-1.html");
+    const expectedFile = path.join(TMP, "My Page-1-10.html");
     expect(fs.existsSync(expectedFile)).toBe(true);
     expect(fs.readFileSync(expectedFile, "utf8")).toBe("<html>content</html>");
   });
@@ -128,15 +128,15 @@ describe("sync", () => {
     expect(files).toHaveLength(0);
   });
 
-  it("skips download when filename already exists on disk", async () => {
-    fs.writeFileSync(path.join(TMP, "Page-5.html"), "old");
+  it("skips download when the newest snapshot filename already exists on disk", async () => {
+    fs.writeFileSync(path.join(TMP, "Page-5-10.html"), "old");
     const bookmarks = [{ id: 5, title: "Page" }];
     const assets = { 5: [{ id: 10, asset_type: "snapshot" }] };
     const downloads = { 10: "new content" };
 
     await runSync(bookmarks, assets, downloads);
 
-    expect(fs.readFileSync(path.join(TMP, "Page-5.html"), "utf8")).toBe("old");
+    expect(fs.readFileSync(path.join(TMP, "Page-5-10.html"), "utf8")).toBe("old");
     const htmlFiles = fs.readdirSync(TMP).filter((f) => f.endsWith(".html"));
     expect(htmlFiles).toHaveLength(1);
   });
@@ -160,9 +160,9 @@ describe("sync", () => {
 
     await runSync(bookmarks, assets, downloads);
 
-    expect(fs.readFileSync(path.join(TMP, "Alpha-1.html"), "utf8")).toBe("alpha");
-    expect(fs.readFileSync(path.join(TMP, "Beta-2.html"), "utf8")).toBe("beta");
-    expect(fs.readFileSync(path.join(TMP, "Gamma-3.html"), "utf8")).toBe("gamma");
+    expect(fs.readFileSync(path.join(TMP, "Alpha-1-10.html"), "utf8")).toBe("alpha");
+    expect(fs.readFileSync(path.join(TMP, "Beta-2-20.html"), "utf8")).toBe("beta");
+    expect(fs.readFileSync(path.join(TMP, "Gamma-3-30.html"), "utf8")).toBe("gamma");
   });
 
   it("uses sanitized title for filenames", async () => {
@@ -172,7 +172,7 @@ describe("sync", () => {
 
     await runSync(bookmarks, assets, downloads);
 
-    const expectedFile = path.join(TMP, "What A Great Page-1.html");
+    const expectedFile = path.join(TMP, "What A Great Page-1-10.html");
     expect(fs.existsSync(expectedFile)).toBe(true);
   });
 
@@ -211,7 +211,7 @@ describe("sync", () => {
       log: silentLog,
     });
 
-    expect(fs.readFileSync(path.join(TMP, "Good-2.html"), "utf8")).toBe("good content");
+    expect(fs.readFileSync(path.join(TMP, "Good-2-20.html"), "utf8")).toBe("good content");
   });
 
   it("retries transient download failures and succeeds", async () => {
@@ -230,7 +230,7 @@ describe("sync", () => {
 
     await runSync(bookmarks, assets, {}, { downloadFile, retryDelay: 5 });
 
-    expect(fs.readFileSync(path.join(TMP, "Page-1.html"), "utf8")).toBe("content");
+    expect(fs.readFileSync(path.join(TMP, "Page-1-10.html"), "utf8")).toBe("content");
     expect(calls).toBe(3);
   });
 
@@ -300,7 +300,32 @@ describe("sync", () => {
 
     await runSync(bookmarks, assets, downloads);
 
-    expect(fs.readFileSync(path.join(TMP, "Page-1.html"), "utf8")).toBe("newest");
+    expect(fs.readFileSync(path.join(TMP, "Page-1-20.html"), "utf8")).toBe("newest");
+  });
+
+  it("keeps only the newest snapshot when a new asset appears", async () => {
+    const bookmarks = [{ id: 1, title: "Page" }];
+    await runSync(
+      bookmarks,
+      { 1: [{ id: 10, asset_type: "snapshot", created_at: "2025-01-01T00:00:00Z" }] },
+      { 10: "old" },
+    );
+    expect(fs.existsSync(path.join(TMP, "Page-1-10.html"))).toBe(true);
+
+    const log = await runSync(
+      bookmarks,
+      {
+        1: [
+          { id: 10, asset_type: "snapshot", created_at: "2025-01-01T00:00:00Z" },
+          { id: 20, asset_type: "snapshot", created_at: "2025-02-01T00:00:00Z" },
+        ],
+      },
+      { 10: "old", 20: "new" },
+    );
+
+    expect(log[0]).toMatchObject({ status: "ok", filename: "Page-1-20.html" });
+    expect(fs.existsSync(path.join(TMP, "Page-1-10.html"))).toBe(false);
+    expect(fs.readFileSync(path.join(TMP, "Page-1-20.html"), "utf8")).toBe("new");
   });
 
   it("preserves metadata for skipped files on re-sync", async () => {
@@ -312,33 +337,38 @@ describe("sync", () => {
 
     const metaPath = path.join(TMP, "meta.json");
     const meta1 = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    expect(meta1["Page-1.html"]).toBeDefined();
-    expect(meta1["Page-1.html"].tags).toEqual(["tag1"]);
+    expect(meta1["Page-1-10.html"]).toBeDefined();
+    expect(meta1["Page-1-10.html"].tags).toEqual(["tag1"]);
 
     await runSync(bookmarks, assets, downloads);
 
     const meta2 = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    expect(meta2["Page-1.html"]).toBeDefined();
-    expect(meta2["Page-1.html"].tags).toEqual(["tag1"]);
+    expect(meta2["Page-1-10.html"]).toBeDefined();
+    expect(meta2["Page-1-10.html"].tags).toEqual(["tag1"]);
   });
 
-  it("does not query assets for bookmarks whose file already exists", async () => {
-    fs.writeFileSync(path.join(TMP, "Page-5.html"), "old");
+  it("checks assets every sync and skips an existing newest snapshot", async () => {
+    fs.writeFileSync(path.join(TMP, "Page-5-10.html"), "old");
     const bookmarks = [{ id: 5, title: "Page" }];
     const base = "https://linkding.test";
     let assetCalls = 0;
+    let downloads = 0;
     const apiGet: ApiGet = async (url: string) => {
       if (url.includes("/bookmarks/5/assets/")) {
         assetCalls++;
-        return { results: [], next: null, count: 0 };
+        return { results: [{ id: 10, asset_type: "snapshot" }], next: null, count: 1 };
       }
       return { results: bookmarks, next: null, count: 1 };
     };
+    const downloadFile: DownloadFile = async () => {
+      downloads++;
+    };
 
-    await sync({ base, snapshotDir: TMP, apiGet, downloadFile: makeDownloader(), log: silentLog });
+    await sync({ base, snapshotDir: TMP, apiGet, downloadFile, log: silentLog });
 
-    expect(assetCalls).toBe(0);
-    expect(fs.readFileSync(path.join(TMP, "Page-5.html"), "utf8")).toBe("old");
+    expect(assetCalls).toBe(1);
+    expect(downloads).toBe(0);
+    expect(fs.readFileSync(path.join(TMP, "Page-5-10.html"), "utf8")).toBe("old");
   });
 
   it("records the downloaded asset id in meta.json", async () => {
@@ -349,42 +379,34 @@ describe("sync", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].assetId).toBe(10);
+    expect(meta["Page-1-10.html"].assetId).toBe(10);
   });
 
-  it("downloads the renamed snapshot and leaves the old file out of sync", async () => {
+  it("downloads the renamed snapshot and removes the old file", async () => {
     const assets = { 1: [{ id: 10, asset_type: "snapshot", created_at: "2025-01-01T00:00:00Z" }] };
     const downloads = { 10: "content" };
 
     await runSync([{ id: 1, title: "Original" }], assets, downloads);
-    expect(fs.existsSync(path.join(TMP, "Original-1.html"))).toBe(true);
+    expect(fs.existsSync(path.join(TMP, "Original-1-10.html"))).toBe(true);
 
     const log = await runSync([{ id: 1, title: "Renamed" }], assets, downloads);
 
-    expect(fs.readFileSync(path.join(TMP, "Renamed-1.html"), "utf8")).toBe("content");
-    expect(fs.existsSync(path.join(TMP, "Original-1.html"))).toBe(true);
-    expect(log[0]).toMatchObject({ status: "ok", filename: "Renamed-1.html" });
+    expect(fs.readFileSync(path.join(TMP, "Renamed-1-10.html"), "utf8")).toBe("content");
+    expect(fs.existsSync(path.join(TMP, "Original-1-10.html"))).toBe(false);
+    expect(log[0]).toMatchObject({ status: "ok", filename: "Renamed-1-10.html" });
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Renamed-1.html"]).toBeDefined();
-    expect(meta["Original-1.html"]).toBeUndefined();
+    expect(meta["Renamed-1-10.html"]).toBeDefined();
+    expect(meta["Original-1-10.html"]).toBeUndefined();
 
-    // The old file is stale, not orphaned: clean keeps it like an archived snapshot.
-    linkding.bookmarks = [{ id: 1, title: "Renamed" }];
-    linkding.archived = [];
-    const result = await clean({ base: "https://linkding.test", snapshotDir: TMP, apiGet: makeApi("https://linkding.test"), tag: "Offline", log: silentLog });
-    expect(result.removed).toEqual([]);
-    expect(fs.existsSync(path.join(TMP, "Original-1.html"))).toBe(true);
-    expect(fs.existsSync(path.join(TMP, "Renamed-1.html"))).toBe(true);
-
-    // Renaming back must not trust the stale filename: download it again.
+    // Renaming back downloads again because the previous file was removed.
     const back = await runSync([{ id: 1, title: "Original" }], assets, { 10: "fresh content" });
-    expect(back[0]).toMatchObject({ status: "ok", filename: "Original-1.html" });
-    expect(fs.readFileSync(path.join(TMP, "Original-1.html"), "utf8")).toBe("fresh content");
-    expect(fs.existsSync(path.join(TMP, "Renamed-1.html"))).toBe(true);
+    expect(back[0]).toMatchObject({ status: "ok", filename: "Original-1-10.html" });
+    expect(fs.readFileSync(path.join(TMP, "Original-1-10.html"), "utf8")).toBe("fresh content");
+    expect(fs.existsSync(path.join(TMP, "Renamed-1-10.html"))).toBe(false);
     const metaBack = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(metaBack["Original-1.html"]).toBeDefined();
-    expect(metaBack["Renamed-1.html"]).toBeUndefined();
+    expect(metaBack["Original-1-10.html"]).toBeDefined();
+    expect(metaBack["Renamed-1-10.html"]).toBeUndefined();
   });
 });
 
@@ -437,14 +459,14 @@ describe("clean", () => {
   it("keeps a snapshot after archiving it and syncing", async () => {
     const bookmark: LinkdingBookmark = { id: 1, title: "Page" };
     await runSync([bookmark], { 1: [{ id: 10, asset_type: "snapshot" }] }, { 10: "content" });
-    expect(fs.existsSync(path.join(TMP, "Page-1.html"))).toBe(true);
+    expect(fs.existsSync(path.join(TMP, "Page-1-10.html"))).toBe(true);
 
     // Archiving removes it from the regular list but keeps it in the archive.
     linkding.bookmarks = [];
     linkding.archived = [{ ...bookmark, unread: false }];
     await clean({ base, snapshotDir: TMP, apiGet: makeApi(base), tag: "Offline", log: silentLog });
 
-    expect(fs.existsSync(path.join(TMP, "Page-1.html"))).toBe(true);
+    expect(fs.existsSync(path.join(TMP, "Page-1-10.html"))).toBe(true);
   });
 
   it("clean removes stale entries from meta.json", async () => {
@@ -491,11 +513,11 @@ describe("clean", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].articleUrl).toBe("https://example.com/article");
+    expect(meta["Page-1-10.html"].articleUrl).toBe("https://example.com/article");
   });
 
   it("stores articleUrl in meta for skipped bookmarks on re-sync", async () => {
-    fs.writeFileSync(path.join(TMP, "Page-1.html"), "existing");
+    fs.writeFileSync(path.join(TMP, "Page-1-10.html"), "existing");
     const bookmarks: LinkdingBookmark[] = [{ id: 1, title: "Page", url: "https://example.com/article", tag_names: ["tag1"] }];
     const assets = { 1: [{ id: 10, asset_type: "snapshot" }] };
     const downloads = { 10: "content" };
@@ -503,7 +525,7 @@ describe("clean", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].articleUrl).toBe("https://example.com/article");
+    expect(meta["Page-1-10.html"].articleUrl).toBe("https://example.com/article");
   });
 
   it("stores unread=true in meta for unread bookmarks", async () => {
@@ -514,7 +536,7 @@ describe("clean", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].unread).toBe(true);
+    expect(meta["Page-1-10.html"].unread).toBe(true);
   });
 
   it("stores unread=false in meta for read bookmarks", async () => {
@@ -525,7 +547,7 @@ describe("clean", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].unread).toBe(false);
+    expect(meta["Page-1-10.html"].unread).toBe(false);
   });
 
   it("defaults to unread=true when field is absent", async () => {
@@ -536,7 +558,7 @@ describe("clean", () => {
     await runSync(bookmarks, assets, downloads);
 
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Page-1.html"].unread).toBe(true);
+    expect(meta["Page-1-10.html"].unread).toBe(true);
   });
 
   it("clean updates unread state for surviving bookmarks", async () => {

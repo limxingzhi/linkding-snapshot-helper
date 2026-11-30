@@ -5,6 +5,7 @@ import type {
   ApiGet,
   CleanOptions,
   LinkdingBookmark,
+  Logger,
   MetaEntry,
   MetaRecord,
   SyncLogEntry,
@@ -30,6 +31,41 @@ export function isTransientError(e: unknown): boolean {
   if (e.name === "TimeoutError" || e.name === "AbortError") return true;
   if (/socket hang up/i.test(e.message)) return true;
   return e.cause instanceof Error && isTransientError(e.cause);
+}
+
+export interface SnapshotFilename {
+  title: string;
+  bookmarkId: number;
+  assetId?: number;
+}
+
+// Snapshots are versioned by asset id, so the filename carries it alongside the
+// bookmark id: "{title}-{bookmarkId}-{assetId}.html". Files written before the
+// asset id was included use "{title}-{bookmarkId}.html" and remain readable.
+export function parseSnapshotFilename(file: string): SnapshotFilename | null {
+  const current = file.match(/^(.*)-(\d+)-(\d+)\.html$/);
+  if (current) {
+    return { title: current[1], bookmarkId: Number(current[2]), assetId: Number(current[3]) };
+  }
+  const legacy = file.match(/^(.*)-(\d+)\.html$/);
+  if (legacy) {
+    return { title: legacy[1], bookmarkId: Number(legacy[2]) };
+  }
+  return null;
+}
+
+// Only the newest snapshot for a bookmark is kept. Any file for the same
+// bookmark id, whether an older asset version or a leftover from an earlier
+// title, is removed once the current file is on disk.
+function removeOtherVersions(existing: Set<string>, snapshotDir: string, bookmarkId: number, keep: string, logger: Logger): void {
+  for (const f of [...existing]) {
+    if (f === keep || !f.endsWith(".html")) continue;
+    const parsed = parseSnapshotFilename(f);
+    if (!parsed || parsed.bookmarkId !== bookmarkId) continue;
+    fs.unlinkSync(path.join(snapshotDir, f));
+    existing.delete(f);
+    logger.info(`Removed older snapshot: ${f}`);
+  }
 }
 
 async function withRetry<T>(fn: () => Promise<T>, retries: number, retryDelay: number): Promise<T> {
@@ -60,17 +96,6 @@ export async function sync({
   fs.mkdirSync(snapshotDir, { recursive: true });
   const existing = new Set(fs.readdirSync(snapshotDir).filter((f) => f.endsWith(".html")));
 
-  // Prior metadata is only used to carry the asset id across syncs and to tell
-  // a current file apart from a stale one left behind by a rename. Files under
-  // older titles are not in meta.json, so they are not treated as synced.
-  let metaOnDisk: MetaRecord = {};
-  try {
-    metaOnDisk = readMeta(snapshotDir);
-  } catch {
-    logger.warn("meta.json unreadable, starting with empty metadata");
-  }
-  const trackedBookmarkIds = new Set(Object.values(metaOnDisk).map((rec) => rec.id));
-
   const bookmarks: LinkdingBookmark[] = [];
   let url: string | null = `${base}/api/bookmarks/?q=%23${encodeURIComponent(tag)}&limit=100`;
   while (url) {
@@ -89,7 +114,6 @@ export async function sync({
     const bmId = bm.id;
     const title = bm.title || "untitled";
     const safeTitle = sanitize(title);
-    const filename = `${safeTitle}-${bmId}.html`;
     const commonFields = {
       tags: bm.tag_names || [],
       bookmarkUrl: `${base}/bookmarks?q=%23${tag}&details=${bmId}`,
@@ -98,27 +122,9 @@ export async function sync({
     };
 
     try {
-      // A file under this exact name is normally the current copy. The
-      // exception is a file left over from an earlier title while meta.json
-      // points at the bookmark's newer filename: that file is out of sync, so
-      // download it again instead of trusting its name.
-      const metaEntry = metaOnDisk[filename];
-      const staleRename = !metaEntry && trackedBookmarkIds.has(bmId);
-      if (existing.has(filename) && !staleRename) {
-        logger.info(`[${i + 1}/${bookmarks.length}] SKIP (already exists): ${safeTitle}`);
-        log.push({
-          status: "skip",
-          title: safeTitle,
-          reason: "already exists",
-          filename,
-          bookmarkId: bmId,
-          ...commonFields,
-          assetId: metaEntry?.assetId,
-        });
-        continue;
-      }
-
-      // Missing files and stale rename leftovers need an asset lookup.
+      // Asset ids version every snapshot, so the newest asset id is part of the
+      // filename. Listing assets on every sync is what lets an updated snapshot
+      // replace the old one instead of looking like an already-downloaded file.
       const assetsData = AssetListResponseSchema.parse(
         await withRetry(() => apiGet(`${base}/api/bookmarks/${bmId}/assets/`), retries, retryDelay),
       );
@@ -134,10 +140,23 @@ export async function sync({
         (a.created_at || "") > (b.created_at || "") ? a : b
       );
       const assetId = asset.id;
+      const filename = `${safeTitle}-${bmId}-${assetId}.html`;
 
-      // Always download under the current title. If the bookmark was renamed,
-      // the snapshot under the old filename stays on disk but drops out of
-      // meta.json, so it is no longer treated as the bookmark's active copy.
+      if (existing.has(filename)) {
+        logger.info(`[${i + 1}/${bookmarks.length}] SKIP (already exists): ${safeTitle}`);
+        log.push({
+          status: "skip",
+          title: safeTitle,
+          reason: "already exists",
+          filename,
+          bookmarkId: bmId,
+          ...commonFields,
+          assetId,
+        });
+        removeOtherVersions(existing, snapshotDir, bmId, filename, logger);
+        continue;
+      }
+
       const filepath = path.join(snapshotDir, filename);
       await withRetry(() => downloadFile(`${base}/api/bookmarks/${bmId}/assets/${assetId}/download/`, filepath), retries, retryDelay);
 
@@ -145,6 +164,10 @@ export async function sync({
       if (delay > 0) {
         await new Promise((r) => setTimeout(r, delay));
       }
+
+      // Drop older asset versions and any file left behind by an earlier title.
+      removeOtherVersions(existing, snapshotDir, bmId, filename, logger);
+      existing.add(filename);
 
       const size = fs.statSync(filepath).size;
       logger.info(`[${i + 1}/${bookmarks.length}] OK: ${filename} (${size.toLocaleString()} bytes)`);
@@ -252,8 +275,8 @@ export async function clean({
 
   // Remove orphan .html files
   for (const f of htmlFiles) {
-    const match = f.match(/-(\d+)\.html$/);
-    if (!match || !activeIds.has(match[1])) {
+    const parsed = parseSnapshotFilename(f);
+    if (!parsed || !activeIds.has(String(parsed.bookmarkId))) {
       fs.unlinkSync(path.join(snapshotDir, f));
       removed.push(f);
       logger.info(`CLEAN: removed ${f}`);
