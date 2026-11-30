@@ -60,22 +60,16 @@ export async function sync({
   fs.mkdirSync(snapshotDir, { recursive: true });
   const existing = new Set(fs.readdirSync(snapshotDir).filter((f) => f.endsWith(".html")));
 
-  // Prior metadata: map each bookmark id to the file we already hold and the
-  // asset id it was downloaded from. Lets us skip re-downloading when the
-  // newest snapshot is unchanged, even if the title (and thus filename) changed.
+  // Prior metadata is only used to carry the asset id across syncs and to tell
+  // a current file apart from a stale one left behind by a rename. Files under
+  // older titles are not in meta.json, so they are not treated as synced.
   let metaOnDisk: MetaRecord = {};
   try {
     metaOnDisk = readMeta(snapshotDir);
   } catch {
     logger.warn("meta.json unreadable, starting with empty metadata");
   }
-  const knownByBookmark = new Map<number, Array<{ filename: string; assetId?: number }>>();
-  for (const [filename, rec] of Object.entries(metaOnDisk)) {
-    if (!existing.has(filename)) continue;
-    const known = knownByBookmark.get(rec.id) ?? [];
-    known.push({ filename, assetId: rec.assetId });
-    knownByBookmark.set(rec.id, known);
-  }
+  const trackedBookmarkIds = new Set(Object.values(metaOnDisk).map((rec) => rec.id));
 
   const bookmarks: LinkdingBookmark[] = [];
   let url: string | null = `${base}/api/bookmarks/?q=%23${encodeURIComponent(tag)}&limit=100`;
@@ -104,9 +98,13 @@ export async function sync({
     };
 
     try {
-      // The file already exists: nothing to do, and the asset lookup would be
-      // wasted work. Skipping it keeps steady-state syncs to a few API calls.
-      if (existing.has(filename)) {
+      // A file under this exact name is normally the current copy. The
+      // exception is a file left over from an earlier title while meta.json
+      // points at the bookmark's newer filename: that file is out of sync, so
+      // download it again instead of trusting its name.
+      const metaEntry = metaOnDisk[filename];
+      const staleRename = !metaEntry && trackedBookmarkIds.has(bmId);
+      if (existing.has(filename) && !staleRename) {
         logger.info(`[${i + 1}/${bookmarks.length}] SKIP (already exists): ${safeTitle}`);
         log.push({
           status: "skip",
@@ -115,12 +113,12 @@ export async function sync({
           filename,
           bookmarkId: bmId,
           ...commonFields,
-          assetId: metaOnDisk[filename]?.assetId,
+          assetId: metaEntry?.assetId,
         });
         continue;
       }
 
-      // Only bookmarks without a matching file need an asset lookup.
+      // Missing files and stale rename leftovers need an asset lookup.
       const assetsData = AssetListResponseSchema.parse(
         await withRetry(() => apiGet(`${base}/api/bookmarks/${bmId}/assets/`), retries, retryDelay),
       );
@@ -137,24 +135,9 @@ export async function sync({
       );
       const assetId = asset.id;
 
-      // The newest snapshot is one we already downloaded under an older
-      // filename (the bookmark was renamed, so the title-derived filename no
-      // longer matches). Re-downloading would duplicate the same content.
-      const known = knownByBookmark.get(bmId)?.find((k) => k.assetId != null && k.assetId === assetId);
-      if (known) {
-        logger.info(`[${i + 1}/${bookmarks.length}] SKIP (snapshot unchanged): ${safeTitle}`);
-        log.push({
-          status: "skip",
-          title: safeTitle,
-          reason: "snapshot unchanged",
-          filename: known.filename,
-          bookmarkId: bmId,
-          ...commonFields,
-          assetId,
-        });
-        continue;
-      }
-
+      // Always download under the current title. If the bookmark was renamed,
+      // the snapshot under the old filename stays on disk but drops out of
+      // meta.json, so it is no longer treated as the bookmark's active copy.
       const filepath = path.join(snapshotDir, filename);
       await withRetry(() => downloadFile(`${base}/api/bookmarks/${bmId}/assets/${assetId}/download/`, filepath), retries, retryDelay);
 

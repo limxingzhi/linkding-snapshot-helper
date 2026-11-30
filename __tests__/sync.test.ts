@@ -352,7 +352,7 @@ describe("sync", () => {
     expect(meta["Page-1.html"].assetId).toBe(10);
   });
 
-  it("skips re-download when the newest snapshot is unchanged after a rename", async () => {
+  it("downloads the renamed snapshot and leaves the old file out of sync", async () => {
     const assets = { 1: [{ id: 10, asset_type: "snapshot", created_at: "2025-01-01T00:00:00Z" }] };
     const downloads = { 10: "content" };
 
@@ -361,12 +361,30 @@ describe("sync", () => {
 
     const log = await runSync([{ id: 1, title: "Renamed" }], assets, downloads);
 
-    expect(fs.existsSync(path.join(TMP, "Renamed-1.html"))).toBe(false);
+    expect(fs.readFileSync(path.join(TMP, "Renamed-1.html"), "utf8")).toBe("content");
     expect(fs.existsSync(path.join(TMP, "Original-1.html"))).toBe(true);
-    expect(log[0]).toMatchObject({ status: "skip", reason: "snapshot unchanged" });
+    expect(log[0]).toMatchObject({ status: "ok", filename: "Renamed-1.html" });
+
     const meta = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
-    expect(meta["Original-1.html"]).toBeDefined();
-    expect(meta["Renamed-1.html"]).toBeUndefined();
+    expect(meta["Renamed-1.html"]).toBeDefined();
+    expect(meta["Original-1.html"]).toBeUndefined();
+
+    // The old file is stale, not orphaned: clean keeps it like an archived snapshot.
+    linkding.bookmarks = [{ id: 1, title: "Renamed" }];
+    linkding.archived = [];
+    const result = await clean({ base: "https://linkding.test", snapshotDir: TMP, apiGet: makeApi("https://linkding.test"), tag: "Offline", log: silentLog });
+    expect(result.removed).toEqual([]);
+    expect(fs.existsSync(path.join(TMP, "Original-1.html"))).toBe(true);
+    expect(fs.existsSync(path.join(TMP, "Renamed-1.html"))).toBe(true);
+
+    // Renaming back must not trust the stale filename: download it again.
+    const back = await runSync([{ id: 1, title: "Original" }], assets, { 10: "fresh content" });
+    expect(back[0]).toMatchObject({ status: "ok", filename: "Original-1.html" });
+    expect(fs.readFileSync(path.join(TMP, "Original-1.html"), "utf8")).toBe("fresh content");
+    expect(fs.existsSync(path.join(TMP, "Renamed-1.html"))).toBe(true);
+    const metaBack = JSON.parse(fs.readFileSync(path.join(TMP, "meta.json"), "utf8"));
+    expect(metaBack["Original-1.html"]).toBeDefined();
+    expect(metaBack["Renamed-1.html"]).toBeUndefined();
   });
 });
 

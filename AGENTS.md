@@ -26,9 +26,10 @@ types.ts     → Shared TypeScript types (Logger, ApiGet, LinkdingBookmark, etc.
 ## Key patterns
 
 - **Static files gated by extension**: middleware only serves `.html`; `meta.json` lives in the same dir but is never exposed. Snapshot responses send `Cache-Control: public, max-age=...`, configured by `SNAPSHOT_CACHE_SECONDS` (default 4 hours).
-- **Sync skips first**: bookmarks whose `{title}-{id}.html` already exists are skipped before any asset API call; asset lookups only happen for missing files. Politeness `delay` throttles real downloads only, not skips.
+- **Sync skips first**: bookmarks whose `{title}-{id}.html` already exists are skipped before any asset API call, unless meta.json tracks the bookmark under a different filename (a rename leftover). Politeness `delay` throttles real downloads only, not skips.
 - **Filename convention**: `{sanitizedTitle}-{bookmarkId}.html`. `clean()` regexes out the ID to detect orphans.
-- **meta.json**: written on every sync — full overwrite from current sync log, no incremental merge. Git-ignored. Fields: `id`, `tags`, `url`, `articleUrl`, `unread`, `assetId` (asset id of the downloaded snapshot; lets `sync()` skip re-downloads when a bookmark is renamed but its newest snapshot is unchanged).
+- **meta.json**: written on every sync — full overwrite from current sync log, no incremental merge. Git-ignored. Fields: `id`, `tags`, `url`, `articleUrl`, `unread`, `assetId` (asset id of the downloaded snapshot, carried forward on skip).
+- **Renames**: a bookmark whose title changed is downloaded under the new filename; the file under the old title stays on disk but drops out of meta.json, so it stops updating like an archived snapshot and `clean()` keeps it while the bookmark id is active.
 - **Linkding API**: `Authorization: Token {token}`. Paginated via `next` links (`?q=%23{tag}&limit=100`).
 - **Helmet** with CSP disabled (snapshots load external resources).
 - **ZIP cache**: in-memory, keyed on filename+mtime hash. Invalidated after sync or delete.

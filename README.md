@@ -92,7 +92,8 @@ All endpoints are served under `BASE_PATH` when set (e.g. `GET /snapd/`, `GET /s
 2. For each bookmark, fetches its assets and filters for `asset_type == "snapshot"` (SingleFile uploads)
 3. When multiple snapshots exist, selects the newest one by `created_at`
 4. Downloads each snapshot as `<title>.html`, skipping files that already exist
-5. Serves the downloaded files via Express
+5. When a bookmark is renamed, downloads the new title's snapshot and keeps the old file on disk without treating it as the bookmark's active copy
+6. Serves the downloaded files via Express
 
 Syncs are idempotent: running `/sync` again only downloads new snapshots.
 
