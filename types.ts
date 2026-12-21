@@ -147,13 +147,3 @@ export interface CreateAppOptions {
   logger: Logger;
   archiveBookmark?: ArchiveBookmark;
 }
-
-// ---- Express augmentation ----
-
-declare global {
-  namespace Express {
-    interface Request {
-      isTrusted?: boolean;
-    }
-  }
-}

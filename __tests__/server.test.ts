@@ -1,4 +1,3 @@
-import request from "supertest";
 import fs from "fs";
 import path from "path";
 import { createApp } from "../server";
@@ -10,6 +9,20 @@ const silentLog: Logger = { info: () => {}, warn: () => {}, error: () => {}, toE
 const FIXTURE_DIR = path.join(import.meta.dir, "__fixtures__", "snapshots");
 const TMP_DIR = path.join(import.meta.dir, "__fixtures__", "zip_tmp");
 
+type Handler = ReturnType<typeof createApp>;
+
+function get(handler: Handler, path: string, headers: Record<string, string> = {}): Promise<Response> {
+  return handler(new Request("http://localhost" + path, { headers }));
+}
+
+function post(handler: Handler, path: string, body: string, headers: Record<string, string> = {}): Promise<Response> {
+  return handler(new Request("http://localhost" + path, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+    body,
+  }));
+}
+
 beforeAll(() => {
   fs.mkdirSync(FIXTURE_DIR, { recursive: true });
   fs.writeFileSync(path.join(FIXTURE_DIR, "test-page.html"), "<html>hello</html>");
@@ -19,8 +32,8 @@ afterAll(() => {
   fs.rmSync(FIXTURE_DIR, { recursive: true, force: true });
 });
 
-describe("Express server", () => {
-  let app: ReturnType<typeof createApp>;
+describe("server", () => {
+  let app: Handler;
 
   beforeEach(() => {
     const noopSync = async () => [];
@@ -28,24 +41,23 @@ describe("Express server", () => {
   });
 
   it("serves static HTML files from snapshot directory", async () => {
-    const res = await request(app).get("/test-page.html");
+    const res = await get(app, "/test-page.html");
     expect(res.status).toBe(200);
-    expect(res.text).toBe("<html>hello</html>");
+    expect(await res.text()).toBe("<html>hello</html>");
   });
 
   it("caches snapshot responses for four hours", async () => {
-    const res = await request(app).get("/test-page.html");
-    expect(res.headers["cache-control"]).toContain("public");
-    expect(res.headers["cache-control"]).toContain("max-age=14400");
+    const res = await get(app, "/test-page.html");
+    expect(res.headers.get("cache-control")).toContain("public");
+    expect(res.headers.get("cache-control")).toContain("max-age=14400");
   });
 
   it("reads snapshot cache time from SNAPSHOT_CACHE_SECONDS", async () => {
-    // createApp reads the env var, so set it before creating the instance.
     process.env.SNAPSHOT_CACHE_SECONDS = "7200";
     const customApp = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(customApp).get("/test-page.html");
-    expect(res.headers["cache-control"]).toContain("max-age=7200");
+    const res = await get(customApp, "/test-page.html");
+    expect(res.headers.get("cache-control")).toContain("max-age=7200");
 
     delete process.env.SNAPSHOT_CACHE_SECONDS;
   });
@@ -54,31 +66,32 @@ describe("Express server", () => {
     process.env.SNAPSHOT_CACHE_SECONDS = "not-a-number";
     const customApp = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(customApp).get("/test-page.html");
-    expect(res.headers["cache-control"]).toContain("max-age=14400");
+    const res = await get(customApp, "/test-page.html");
+    expect(res.headers.get("cache-control")).toContain("max-age=14400");
 
     delete process.env.SNAPSHOT_CACHE_SECONDS;
   });
 
   it("includes security headers from helmet", async () => {
-    const res = await request(app).get("/");
-    expect(res.headers["x-content-type-options"]).toBe("nosniff");
-    expect(res.headers["x-frame-options"]).toBeDefined();
+    const res = await get(app, "/");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("x-frame-options")).toBeDefined();
   });
 
   it("renders footer with version and repository link", async () => {
     process.env.APP_VERSION = "1.2.3";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
-    expect(res.text).toContain("https://github.com/limxingzhi/linkding-snapshot-helper");
-    expect(res.text).toContain("version: 1.2.3");
+    const res = await get(app, "/");
+    const body = await res.text();
+    expect(body).toContain("https://github.com/limxingzhi/linkding-snapshot-helper");
+    expect(body).toContain("version: 1.2.3");
 
     delete process.env.APP_VERSION;
   });
 
   it("returns 404 for missing files", async () => {
-    const res = await request(app).get("/nonexistent.html");
+    const res = await get(app, "/nonexistent.html");
     expect(res.status).toBe(404);
   });
 
@@ -86,26 +99,27 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), '{"secret":"data"}');
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/meta.json");
+    const res = await get(app, "/meta.json");
     expect(res.status).toBe(404);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
 
   it("GET /sync triggers sync and redirects to /", async () => {
-    const res = await request(app).get("/sync");
+    const res = await get(app, "/sync");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/");
+    expect(res.headers.get("location")).toBe("/");
   });
 
   it("GET /sync returns 500 without leaking internal error details", async () => {
     const failSync = async () => { throw new Error("secret-internal-url/api/token=abc"); };
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: failSync, logger: silentLog });
 
-    const res = await request(app).get("/sync");
+    const res = await get(app, "/sync");
+    const body = await res.text();
     expect(res.status).toBe(500);
-    expect(res.text).not.toContain("secret-internal-url");
-    expect(res.text).not.toContain("token=abc");
+    expect(body).not.toContain("secret-internal-url");
+    expect(body).not.toContain("token=abc");
   });
 
   it("GET /sync returns 403 for IP outside ADMIN_SUBNET without syncing", async () => {
@@ -113,26 +127,27 @@ describe("Express server", () => {
     let called = false;
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => { called = true; return []; }, logger: silentLog });
 
-    const res = await request(app).get("/sync").set("X-Forwarded-For", "192.168.1.5");
+    const res = await get(app, "/sync", { "X-Forwarded-For": "192.168.1.5" });
     expect(res.status).toBe(403);
     expect(called).toBe(false);
     delete process.env.ADMIN_SUBNET;
   });
 
   it("GET /sync succeeds for default admin range (Tailscale) IP", async () => {
-    const res = await request(app).get("/sync").set("X-Forwarded-For", "100.100.50.25");
+    const res = await get(app, "/sync", { "X-Forwarded-For": "100.100.50.25" });
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/");
+    expect(res.headers.get("location")).toBe("/");
   });
 
   it("allows all subnets by default when ADMIN_SUBNET is unset", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "192.168.1.5");
-    expect(res.text).toContain('action="/delete"');
-    expect(res.text).toContain('href="/sync"');
+    const res = await get(app, "/", { "X-Forwarded-For": "192.168.1.5" });
+    const body = await res.text();
+    expect(body).toContain('action="/delete"');
+    expect(body).toContain('href="/sync"');
 
-    const resSync = await request(app).get("/sync").set("X-Forwarded-For", "192.168.1.5");
+    const resSync = await get(app, "/sync", { "X-Forwarded-For": "192.168.1.5" });
     expect(resSync.status).toBe(302);
   });
 
@@ -140,18 +155,20 @@ describe("Express server", () => {
     process.env.ADMIN_SUBNET = "10.20.0.0/16";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const resTrusted = await request(app).get("/").set("X-Forwarded-For", "10.20.3.4");
-    expect(resTrusted.text).toContain('action="/delete"');
-    expect(resTrusted.text).toContain('href="/sync"');
+    const resTrusted = await get(app, "/", { "X-Forwarded-For": "10.20.3.4" });
+    const trustedBody = await resTrusted.text();
+    expect(trustedBody).toContain('action="/delete"');
+    expect(trustedBody).toContain('href="/sync"');
 
-    const resUntrusted = await request(app).get("/").set("X-Forwarded-For", "100.100.50.25");
-    expect(resUntrusted.text).not.toContain('action="/delete"');
-    expect(resUntrusted.text).not.toContain('href="/sync"');
+    const resUntrusted = await get(app, "/", { "X-Forwarded-For": "100.100.50.25" });
+    const untrustedBody = await resUntrusted.text();
+    expect(untrustedBody).not.toContain('action="/delete"');
+    expect(untrustedBody).not.toContain('href="/sync"');
 
-    const resSync = await request(app).get("/sync").set("X-Forwarded-For", "10.20.3.4");
+    const resSync = await get(app, "/sync", { "X-Forwarded-For": "10.20.3.4" });
     expect(resSync.status).toBe(302);
 
-    const resSyncDenied = await request(app).get("/sync").set("X-Forwarded-For", "100.100.50.25");
+    const resSyncDenied = await get(app, "/sync", { "X-Forwarded-For": "100.100.50.25" });
     expect(resSyncDenied.status).toBe(403);
 
     delete process.env.ADMIN_SUBNET;
@@ -161,14 +178,14 @@ describe("Express server", () => {
     process.env.ADMIN_SUBNET = "10.20.0.0/16,192.168.100.0/24";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res1 = await request(app).get("/").set("X-Forwarded-For", "10.20.9.9");
-    expect(res1.text).toContain('action="/delete"');
+    const res1 = await get(app, "/", { "X-Forwarded-For": "10.20.9.9" });
+    expect(await res1.text()).toContain('action="/delete"');
 
-    const res2 = await request(app).get("/").set("X-Forwarded-For", "192.168.100.77");
-    expect(res2.text).toContain('action="/delete"');
+    const res2 = await get(app, "/", { "X-Forwarded-For": "192.168.100.77" });
+    expect(await res2.text()).toContain('action="/delete"');
 
-    const res3 = await request(app).get("/").set("X-Forwarded-For", "192.168.101.77");
-    expect(res3.text).not.toContain('action="/delete"');
+    const res3 = await get(app, "/", { "X-Forwarded-For": "192.168.101.77" });
+    expect(await res3.text()).not.toContain('action="/delete"');
 
     delete process.env.ADMIN_SUBNET;
   });
@@ -179,27 +196,23 @@ describe("Express server", () => {
     const origReaddir = fs.readdirSync;
     fs.readdirSync = () => { throw new Error("disk error"); };
 
-    const res = await request(app).get("/download.zip");
+    const res = await get(app, "/download.zip");
     expect(res.status).toBe(500);
-    expect(res.body).toHaveProperty("error");
+    expect(await res.json()).toHaveProperty("error");
 
     fs.readdirSync = origReaddir;
     fs.unlinkSync(path.join(FIXTURE_DIR, "throw.html"));
   });
 
   it("GET /download.zip returns a zip containing all snapshots", async () => {
-    const res = await request(app).get("/download.zip").buffer(true).parse((res, callback) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => callback(null, Buffer.concat(chunks)));
-    });
+    const res = await get(app, "/download.zip");
     expect(res.status).toBe(200);
-    expect(res.headers["content-type"]).toMatch(/application\/zip/);
-    expect(res.headers["content-disposition"]).toMatch(/snapshots - \d{4}-\d{2}-\d{2}\.zip/);
+    expect(res.headers.get("content-type")).toMatch(/application\/zip/);
+    expect(res.headers.get("content-disposition")).toMatch(/snapshots - \d{4}-\d{2}-\d{2}\.zip/);
 
     fs.mkdirSync(TMP_DIR, { recursive: true });
     const zipPath = path.join(TMP_DIR, "out.zip");
-    fs.writeFileSync(zipPath, res.body);
+    fs.writeFileSync(zipPath, Buffer.from(await res.arrayBuffer()));
     execSync(`unzip -o ${zipPath} -d ${TMP_DIR}/out`, { stdio: "pipe" });
 
     const extracted = fs.readdirSync(path.join(TMP_DIR, "out")).sort();
@@ -216,10 +229,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain("https://example.com&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;");
-    expect(res.text).not.toMatch(/href="[^"]*<script>/);
+    expect(body).toContain("https://example.com&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(body).not.toMatch(/href="[^"]*<script>/);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -229,9 +243,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("it&#39;s");
+    expect(await res.text()).toContain("it&#39;s");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -241,9 +255,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("is-read");
+    expect(await res.text()).toContain("is-read");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -253,10 +267,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('class=""');
-    expect(res.text).not.toMatch(/class="[^"]*is-read[^"]*"/);
+    expect(body).toContain('class=""');
+    expect(body).not.toMatch(/class="[^"]*is-read[^"]*"/);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -266,10 +281,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], tag: "Offline", logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain("other");
-    expect(res.text).not.toContain("Offline");
+    expect(body).toContain("other");
+    expect(body).not.toContain("Offline");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -278,9 +294,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "delete-me.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").send("file=delete-me.html");
+    const res = await post(app, "/delete", "file=delete-me.html");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/");
+    expect(res.headers.get("location")).toBe("/");
     expect(fs.existsSync(path.join(FIXTURE_DIR, "delete-me.html"))).toBe(false);
   });
 
@@ -290,7 +306,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    await request(app).post("/delete").send("file=stale.html");
+    await post(app, "/delete", "file=stale.html");
 
     const updated = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, "meta.json"), "utf8"));
     expect(updated["keep.html"]).toBeDefined();
@@ -301,21 +317,21 @@ describe("Express server", () => {
   it("POST /delete returns 400 for missing file parameter", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").send("nope=1");
+    const res = await post(app, "/delete", "nope=1");
     expect(res.status).toBe(400);
   });
 
   it("POST /delete returns 400 for path traversal attempts", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").send("file=../etc/passwd");
+    const res = await post(app, "/delete", "file=../etc/passwd");
     expect(res.status).toBe(400);
   });
 
   it("POST /delete returns 404 for non-existent file", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").send("file=nonexistent.html");
+    const res = await post(app, "/delete", "file=nonexistent.html");
     expect(res.status).toBe(404);
   });
 
@@ -324,10 +340,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/archive"');
-    expect(res.text).toContain("archive-dot");
+    expect(body).toContain('action="/archive"');
+    expect(body).toContain("archive-dot");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -338,9 +355,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("window.open('https://ld.example/bookmarks?details=42','_blank')");
+    expect(await res.text()).toContain("window.open('https://ld.example/bookmarks?details=42','_blank')");
 
     delete process.env.LINKDING_DISPLAY_URL;
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -352,12 +369,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog, archiveBookmark: async () => {} });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    // Raw HTML: &#39; is decoded to ' by the HTML tokenizer, and the
-    // backslash keeps it inside the JS string literal.
-    expect(res.text).toContain("confirmOrSkip('Archive What\\&#39;s new?', event)");
-    expect(res.text).not.toContain("confirmOrSkip('Archive What's new?', event)");
+    expect(body).toContain("confirmOrSkip('Archive What\\&#39;s new?', event)");
+    expect(body).not.toContain("confirmOrSkip('Archive What's new?', event)");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "What's new-1.html"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -369,10 +385,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog, archiveBookmark: async () => {} });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain("confirmOrSkip('Archive x\\&#39;);alert(1);(\\&#39;?', event)");
-    expect(res.text).not.toContain("confirmOrSkip('Archive x');alert(1);");
+    expect(body).toContain("confirmOrSkip('Archive x\\&#39;);alert(1);(\\&#39;?', event)");
+    expect(body).not.toContain("confirmOrSkip('Archive x');alert(1);");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "x');alert(1);('-1.html"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -382,9 +399,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "it's-mine.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("confirmOrSkip('Delete it\\&#39;s-mine.html — it\\&#39;s-mine.html?', event)");
+    expect(await res.text()).toContain("confirmOrSkip('Delete it\\&#39;s-mine.html — it\\&#39;s-mine.html?', event)");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "it's-mine.html"));
   });
@@ -395,9 +412,10 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "100.100.50.25");
-    expect(res.text).not.toContain('action="/archive"');
-    expect(res.text).toContain("read-dot");
+    const res = await get(app, "/", { "X-Forwarded-For": "100.100.50.25" });
+    const body = await res.text();
+    expect(body).not.toContain('action="/archive"');
+    expect(body).toContain("read-dot");
 
     delete process.env.ADMIN_SUBNET;
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -415,9 +433,9 @@ describe("Express server", () => {
       archiveBookmark: async (id) => { archived.push(id); },
     });
 
-    const res = await request(app).post("/archive").send("file=archive-me.html");
+    const res = await post(app, "/archive", "file=archive-me.html");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/sync");
+    expect(res.headers.get("location")).toBe("/sync");
     expect(archived).toEqual([42]);
     const updated = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, "meta.json"), "utf8"));
     expect(updated["archive-me.html"].unread).toBe(false);
@@ -438,9 +456,13 @@ describe("Express server", () => {
       archiveBookmark: async () => {},
     });
 
-    const res = await request(app).post("/archive").send("file=sync-after.html").redirects(1);
+    const res = await post(app, "/archive", "file=sync-after.html");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/");
+    expect(res.headers.get("location")).toBe("/sync");
+
+    const resSync = await get(app, "/sync");
+    expect(resSync.status).toBe(302);
+    expect(resSync.headers.get("location")).toBe("/");
     expect(synced).toBe(true);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "sync-after.html"));
@@ -458,8 +480,11 @@ describe("Express server", () => {
       archiveBookmark: async () => {},
     });
 
-    const res = await request(app).post("/archive").send("file=sync-fail.html").redirects(1);
-    expect(res.status).toBe(500);
+    const res = await post(app, "/archive", "file=sync-fail.html");
+    expect(res.status).toBe(302);
+
+    const resSync = await get(app, "/sync");
+    expect(resSync.status).toBe(500);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "sync-fail.html"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -469,7 +494,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "no-meta.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog, archiveBookmark: async () => {} });
 
-    const res = await request(app).post("/archive").send("file=no-meta.html");
+    const res = await post(app, "/archive", "file=no-meta.html");
     expect(res.status).toBe(404);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "no-meta.html"));
@@ -478,14 +503,14 @@ describe("Express server", () => {
   it("POST /archive returns 400 for missing file parameter", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/archive").send("nope=1");
+    const res = await post(app, "/archive", "nope=1");
     expect(res.status).toBe(400);
   });
 
   it("POST /archive returns 400 for path traversal attempts", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/archive").send("file=../etc/passwd");
+    const res = await post(app, "/archive", "file=../etc/passwd");
     expect(res.status).toBe(400);
   });
 
@@ -495,7 +520,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog, archiveBookmark: async () => { throw new Error("boom"); } });
 
-    const res = await request(app).post("/archive").send("file=fail-archive.html");
+    const res = await post(app, "/archive", "file=fail-archive.html");
     expect(res.status).toBe(502);
     const metaAfter = JSON.parse(fs.readFileSync(path.join(FIXTURE_DIR, "meta.json"), "utf8"));
     expect(metaAfter["fail-archive.html"].unread).toBe(true);
@@ -508,7 +533,7 @@ describe("Express server", () => {
     process.env.ADMIN_SUBNET = "10.20.0.0/16";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/archive").set("X-Forwarded-For", "100.100.50.25").send("file=x.html");
+    const res = await post(app, "/archive", "file=x.html", { "X-Forwarded-For": "100.100.50.25" });
     expect(res.status).toBe(403);
 
     delete process.env.ADMIN_SUBNET;
@@ -517,18 +542,19 @@ describe("Express server", () => {
   it("shows delete button for snapshots without meta entry", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/delete"');
+    expect(await res.text()).toContain('action="/delete"');
   });
 
   it("shows out-of-sync removal button when out-of-sync files exist", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/delete-out-of-sync"');
-    expect(res.text).toContain("confirmOrSkip('Delete 1 out-of-sync snapshot?', event)");
+    expect(body).toContain('action="/delete-out-of-sync"');
+    expect(body).toContain("confirmOrSkip('Delete 1 out-of-sync snapshot?', event)");
   });
 
   it("hides out-of-sync removal button when every file is in sync", async () => {
@@ -536,8 +562,8 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
-    expect(res.text).not.toContain('action="/delete-out-of-sync"');
+    const res = await get(app, "/");
+    expect(await res.text()).not.toContain('action="/delete-out-of-sync"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -548,9 +574,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/delete-out-of-sync");
+    const res = await get(app, "/delete-out-of-sync");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/");
+    expect(res.headers.get("location")).toBe("/");
     expect(fs.existsSync(path.join(FIXTURE_DIR, "orphan.html"))).toBe(false);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "test-page.html"))).toBe(true);
 
@@ -562,7 +588,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "orphan.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/delete-out-of-sync").set("X-Forwarded-For", "192.168.1.5");
+    const res = await get(app, "/delete-out-of-sync", { "X-Forwarded-For": "192.168.1.5" });
     expect(res.status).toBe(403);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "orphan.html"))).toBe(true);
 
@@ -576,8 +602,8 @@ describe("Express server", () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: slowSync as () => Promise<[]>, logger: silentLog });
 
     const [, res2] = await Promise.all([
-      request(app).get("/sync"),
-      new Promise<any>((r) => setTimeout(() => r(request(app).get("/sync")), 30)),
+      get(app, "/sync"),
+      new Promise<Response>((r) => setTimeout(() => r(get(app, "/sync")), 30)),
     ]);
     expect(res2.status).toBe(302);
     expect(calls).toBe(1);
@@ -588,36 +614,32 @@ describe("Express server", () => {
     const countingSync: SyncFn = async () => { calls++; return []; };
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: countingSync, logger: silentLog });
 
-    await request(app).get("/sync");
+    await get(app, "/sync");
     expect(calls).toBe(1);
-    await request(app).get("/sync");
+    await get(app, "/sync");
     expect(calls).toBe(2);
   });
 
   it("caches zip output and serves identical content on subsequent requests", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res1 = await request(app).get("/download.zip").buffer(true).parse((r, cb) => {
-      const chunks: Buffer[] = []; r.on("data", (c) => chunks.push(c)); r.on("end", () => cb(null, Buffer.concat(chunks)));
-    });
-    const res2 = await request(app).get("/download.zip").buffer(true).parse((r, cb) => {
-      const chunks: Buffer[] = []; r.on("data", (c) => chunks.push(c)); r.on("end", () => cb(null, Buffer.concat(chunks)));
-    });
-    expect(res1.body.equals(res2.body)).toBe(true);
+    const res1 = await get(app, "/download.zip");
+    const res2 = await get(app, "/download.zip");
+    const buf1 = Buffer.from(await res1.arrayBuffer());
+    const buf2 = Buffer.from(await res2.arrayBuffer());
+    expect(buf1.equals(buf2)).toBe(true);
   });
 
   it("invalidates zip cache after delete", async () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "cache-del.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res1 = await request(app).get("/download.zip").buffer(true).parse((r, cb) => {
-      const chunks: Buffer[] = []; r.on("data", (c) => chunks.push(c)); r.on("end", () => cb(null, Buffer.concat(chunks)));
-    });
-    await request(app).post("/delete").send("file=cache-del.html");
-    const res2 = await request(app).get("/download.zip").buffer(true).parse((r, cb) => {
-      const chunks: Buffer[] = []; r.on("data", (c) => chunks.push(c)); r.on("end", () => cb(null, Buffer.concat(chunks)));
-    });
-    expect(res1.body.equals(res2.body)).toBe(false);
+    const res1 = await get(app, "/download.zip");
+    await post(app, "/delete", "file=cache-del.html");
+    const res2 = await get(app, "/download.zip");
+    const buf1 = Buffer.from(await res1.arrayBuffer());
+    const buf2 = Buffer.from(await res2.arrayBuffer());
+    expect(buf1.equals(buf2)).toBe(false);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "cache-del.html"))).toBe(false);
   });
 
@@ -628,18 +650,14 @@ describe("Express server", () => {
     fs.writeFileSync(overridesPath, JSON.stringify({ "1": "https://first.example/article" }));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const readZip = (res: { on: (event: string, cb: (chunk?: Buffer) => void) => void }, cb: (err: null, body: Buffer) => void) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c) => chunks.push(c as Buffer));
-      res.on("end", () => cb(null, Buffer.concat(chunks)));
-    };
-
-    const res1 = await request(app).get("/download.zip").buffer(true).parse(readZip);
+    const res1 = await get(app, "/download.zip");
     await new Promise((r) => setTimeout(r, 10));
     fs.writeFileSync(overridesPath, JSON.stringify({ "1": "https://second.example/article" }));
-    const res2 = await request(app).get("/download.zip").buffer(true).parse(readZip);
+    const res2 = await get(app, "/download.zip");
 
-    expect(res1.body.equals(res2.body)).toBe(false);
+    const buf1 = Buffer.from(await res1.arrayBuffer());
+    const buf2 = Buffer.from(await res2.arrayBuffer());
+    expect(buf1.equals(buf2)).toBe(false);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
     fs.unlinkSync(overridesPath);
@@ -650,9 +668,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).not.toContain('action="/delete"');
+    expect(await res.text()).not.toContain('action="/delete"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -662,10 +680,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('href="https://example.com/article"');
-    expect(res.text).toContain("example.com");
+    expect(body).toContain('href="https://example.com/article"');
+    expect(body).toContain("example.com");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -675,10 +694,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain(">example.com<");
-    expect(res.text).toContain('href="https://www.example.com/article"');
+    expect(body).toContain(">example.com<");
+    expect(body).toContain('href="https://www.example.com/article"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -689,10 +709,11 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('href="https://links.example.com/bookmarks?details=69"');
-    expect(res.text).not.toContain("linkd.example");
+    expect(body).toContain('href="https://links.example.com/bookmarks?details=69"');
+    expect(body).not.toContain("linkd.example");
 
     delete process.env.LINKDING_DISPLAY_URL;
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -703,9 +724,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain('href="https://linkd.example/bookmarks?details=7"');
+    expect(await res.text()).toContain('href="https://linkd.example/bookmarks?details=7"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -716,11 +737,12 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "overrides.json"), JSON.stringify({ "1": "https://real.example.net/read" }));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('href="https://real.example.net/read"');
-    expect(res.text).toContain("real.example.net");
-    expect(res.text).not.toContain('href="https://example.com/article"');
+    expect(body).toContain('href="https://real.example.net/read"');
+    expect(body).toContain("real.example.net");
+    expect(body).not.toContain('href="https://example.com/article"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "overrides.json"));
@@ -731,9 +753,9 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("<th>Domain</th>");
+    expect(await res.text()).toContain("<th>Domain</th>");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
@@ -743,7 +765,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "nope.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").set("X-Forwarded-For", "192.168.1.5").send("file=nope.html");
+    const res = await post(app, "/delete", "file=nope.html", { "X-Forwarded-For": "192.168.1.5" });
     expect(res.status).toBe(403);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "nope.html"))).toBe(true);
     fs.unlinkSync(path.join(FIXTURE_DIR, "nope.html"));
@@ -754,7 +776,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "ts-del.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").set("X-Forwarded-For", "100.100.50.25").send("file=ts-del.html");
+    const res = await post(app, "/delete", "file=ts-del.html", { "X-Forwarded-For": "100.100.50.25" });
     expect(res.status).toBe(302);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "ts-del.html"))).toBe(false);
   });
@@ -763,7 +785,7 @@ describe("Express server", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "local-del.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/delete").send("file=local-del.html");
+    const res = await post(app, "/delete", "file=local-del.html");
     expect(res.status).toBe(302);
     expect(fs.existsSync(path.join(FIXTURE_DIR, "local-del.html"))).toBe(false);
   });
@@ -771,34 +793,34 @@ describe("Express server", () => {
   it("shows delete button for Tailscale IP", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "100.100.50.25");
+    const res = await get(app, "/", { "X-Forwarded-For": "100.100.50.25" });
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/delete"');
+    expect(await res.text()).toContain('action="/delete"');
   });
 
   it("hides delete button for IP outside ADMIN_SUBNET", async () => {
     process.env.ADMIN_SUBNET = "100.64.0.0/10";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "192.168.1.5");
+    const res = await get(app, "/", { "X-Forwarded-For": "192.168.1.5" });
     expect(res.status).toBe(200);
-    expect(res.text).not.toContain('action="/delete"');
+    expect(await res.text()).not.toContain('action="/delete"');
     delete process.env.ADMIN_SUBNET;
   });
 
   it("shows Sync button for admin IP", async () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "100.100.50.25");
-    expect(res.text).toContain('href="/sync"');
+    const res = await get(app, "/", { "X-Forwarded-For": "100.100.50.25" });
+    expect(await res.text()).toContain('href="/sync"');
   });
 
   it("hides Sync button for IP outside ADMIN_SUBNET", async () => {
     process.env.ADMIN_SUBNET = "100.64.0.0/10";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/").set("X-Forwarded-For", "192.168.1.5");
-    expect(res.text).not.toContain('href="/sync"');
+    const res = await get(app, "/", { "X-Forwarded-For": "192.168.1.5" });
+    expect(await res.text()).not.toContain('href="/sync"');
     delete process.env.ADMIN_SUBNET;
   });
 
@@ -809,7 +831,7 @@ describe("Express server", () => {
       const testLog: Logger = { ...silentLog, toExternal: (m) => calls.push(m) };
       const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: testLog });
 
-      await request(app).get("/test-page.html").set("X-Forwarded-For", "192.168.1.5");
+      await get(app, "/test-page.html", { "X-Forwarded-For": "192.168.1.5" });
       expect(calls.length).toBeGreaterThanOrEqual(1);
       expect(calls[0]).toMatch(/^192\.168\.1\.5 - GET \/test-page\.html$/);
       delete process.env.ADMIN_SUBNET;
@@ -821,7 +843,7 @@ describe("Express server", () => {
       const testLog: Logger = { ...silentLog, toExternal: (m) => calls.push(m) };
       const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: testLog });
 
-      await request(app).get("/").set("X-Forwarded-For", "203.0.113.42");
+      await get(app, "/", { "X-Forwarded-For": "203.0.113.42" });
       expect(calls.length).toBeGreaterThanOrEqual(1);
       expect(calls[0]).toMatch(/^203\.0\.113\.42 - GET \/$/);
       delete process.env.ADMIN_SUBNET;
@@ -832,7 +854,7 @@ describe("Express server", () => {
       const testLog: Logger = { ...silentLog, toExternal: (m) => calls.push(m) };
       const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: testLog });
 
-      await request(app).get("/").set("X-Forwarded-For", "100.100.50.25");
+      await get(app, "/", { "X-Forwarded-For": "100.100.50.25" });
       expect(calls).toHaveLength(0);
     });
 
@@ -841,7 +863,7 @@ describe("Express server", () => {
       const testLog: Logger = { ...silentLog, toExternal: (m) => calls.push(m) };
       const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: testLog });
 
-      await request(app).get("/").send();
+      await get(app, "/");
       expect(calls).toHaveLength(0);
     });
   });
@@ -856,29 +878,30 @@ describe("BASE_PATH routing", () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/snapd/");
+    const res = await get(app, "/snapd/");
+    const body = await res.text();
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/snapd/delete"');
-    expect(res.text).toContain('href="/snapd/download.zip"');
-    expect(res.text).toContain('href="/snapd/sync"');
+    expect(body).toContain('action="/snapd/delete"');
+    expect(body).toContain('href="/snapd/download.zip"');
+    expect(body).toContain('href="/snapd/sync"');
   });
 
   it("serves static HTML files under the base path", async () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const htmlRes = await request(app).get("/snapd/test-page.html");
+    const htmlRes = await get(app, "/snapd/test-page.html");
     expect(htmlRes.status).toBe(200);
-    expect(htmlRes.text).toBe("<html>hello</html>");
+    expect(await htmlRes.text()).toBe("<html>hello</html>");
   });
 
   it("GET /snapd/sync redirects to /snapd/ after syncing", async () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/snapd/sync");
+    const res = await get(app, "/snapd/sync");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/snapd/");
+    expect(res.headers.get("location")).toBe("/snapd/");
   });
 
   it("POST /snapd/delete removes a file and redirects to /snapd/", async () => {
@@ -886,9 +909,9 @@ describe("BASE_PATH routing", () => {
     fs.writeFileSync(path.join(FIXTURE_DIR, "prefix-del.html"), "<html>x</html>");
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).post("/snapd/delete").send("file=prefix-del.html");
+    const res = await post(app, "/snapd/delete", "file=prefix-del.html");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/snapd/");
+    expect(res.headers.get("location")).toBe("/snapd/");
     expect(fs.existsSync(path.join(FIXTURE_DIR, "prefix-del.html"))).toBe(false);
   });
 
@@ -896,16 +919,16 @@ describe("BASE_PATH routing", () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/snapd/download.zip");
+    const res = await get(app, "/snapd/download.zip");
     expect(res.status).toBe(200);
-    expect(res.headers["content-type"]).toMatch(/application\/zip/);
+    expect(res.headers.get("content-type")).toMatch(/application\/zip/);
   });
 
   it("returns 404 for unprefixed routes when BASE_PATH is set", async () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/");
+    const res = await get(app, "/");
     expect(res.status).toBe(404);
   });
 
@@ -913,17 +936,17 @@ describe("BASE_PATH routing", () => {
     process.env.BASE_PATH = "/snapd/";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/snapd/");
+    const res = await get(app, "/snapd/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain('action="/snapd/delete"');
+    expect(await res.text()).toContain('action="/snapd/delete"');
   });
 
   it("redirects bare BASE_PATH to BASE_PATH/ so relative links resolve", async () => {
     process.env.BASE_PATH = "/snapd";
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
-    const res = await request(app).get("/snapd");
+    const res = await get(app, "/snapd");
     expect(res.status).toBe(302);
-    expect(res.headers["location"]).toBe("/snapd/");
+    expect(res.headers.get("location")).toBe("/snapd/");
   });
 });
