@@ -146,16 +146,16 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
     const readClass = isUnread ? "" : " is-read";
     const firstCell = bm
       ? isTrusted
-        ? `<form method="POST" action="${esc(basePath)}/archive" style="display:inline"><input type="hidden" name="file" value="${esc(f)}"><button type="submit" class="archive-dot" title="Archive snapshot&#10;Hold Alt/Option to skip confirmation" aria-label="Archive ${esc(name)}" onclick="if(!event.altKey&&!confirm('Archive ${jsStr(name)}?'))return false;window.open('${jsStr(bmDetailsUrl)}','_blank');return true;"></button></form>`
+        ? `<form method="POST" action="${esc(basePath)}/archive" style="display:inline"><input type="hidden" name="file" value="${esc(f)}"><button type="submit" class="archive-dot" title="Archive snapshot&#10;Hold Alt/Option to skip confirmation" aria-label="Archive ${esc(name)}" onclick="if(!confirmOrSkip('Archive ${jsStr(name)}?', event))return false;window.open('${jsStr(bmDetailsUrl)}','_blank');return true;"></button></form>`
         : `<span class="read-dot" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>`
       : isTrusted
-        ? `<form method="POST" action="${esc(basePath)}/delete" style="display:inline"><input type="hidden" name="file" value="${esc(f)}"><button type="submit" class="del-btn" title="Delete snapshot&#10;Hold Alt/Option to skip confirmation" onclick="if(!event.altKey)return confirm('Delete ${jsStr(name)} — ${jsStr(f)}?')" style="background:none;border:none;color:${Colors.comment};cursor:pointer;font-size:14px;padding:2px 4px;line-height:1;">&times;</button></form>`
+        ? `<form method="POST" action="${esc(basePath)}/delete" style="display:inline"><input type="hidden" name="file" value="${esc(f)}"><button type="submit" class="del-btn" title="Delete snapshot&#10;Hold Alt/Option to skip confirmation" onclick="return confirmOrSkip('Delete ${jsStr(name)} — ${jsStr(f)}?', event)" style="background:none;border:none;color:${Colors.comment};cursor:pointer;font-size:14px;padding:2px 4px;line-height:1;">&times;</button></form>`
         : "";
     return `<tr class="${readClass}" style="border-bottom:1px solid ${Colors.bgLight}"><td style="padding:6px 8px;text-align:center;width:32px">${firstCell}</td><td style="padding:6px 12px;font-family:'Fira Code',monospace;font-size:13px">${bmLink}</td><td style="padding:6px 16px 6px 12px"><a href="${esc(f)}" target="_blank" style="color:${Colors.orange}">${esc(name)}</a></td><td style="padding:6px 16px 6px 12px">${domainCell}</td><td style="padding:6px 16px 6px 12px">${tags}</td></tr>`;
   }).join("\n");
   const outOfSync = htmlFiles.filter((f) => !meta[f]);
   const outOfSyncButton = isTrusted && outOfSync.length > 0
-    ? `<a href="${esc(basePath)}/delete-out-of-sync" class="btn" style="background:${Colors.orange};color:${Colors.bg}">Delete ${outOfSync.length}</a>`
+    ? `<form method="GET" action="${esc(basePath)}/delete-out-of-sync" style="display:inline"><button type="submit" class="btn" title="Delete ${outOfSync.length} out-of-sync snapshot${outOfSync.length === 1 ? "" : "s"}&#10;Hold Alt/Option to skip confirmation" style="background:${Colors.orange};color:${Colors.bg}" onclick="return confirmOrSkip('Delete ${outOfSync.length} out-of-sync snapshot${outOfSync.length === 1 ? "" : "s"}?', event)">Delete ${outOfSync.length}</button></form>`
     : "";
   return `<!DOCTYPE html>
 <html lang="en">
@@ -215,6 +215,10 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
     ${outOfSyncButton}
   </footer>
   <script>
+    // Alt/Option skips the confirmation prompt for any destructive action.
+    function confirmOrSkip(message, event) {
+      return !!(event && event.altKey) || confirm(message);
+    }
     let sortedOrderStateIsAsc = true;
     let currentCol = 1;
     function sortTable(col) {

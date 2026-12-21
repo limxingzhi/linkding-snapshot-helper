@@ -356,8 +356,8 @@ describe("Express server", () => {
     expect(res.status).toBe(200);
     // Raw HTML: &#39; is decoded to ' by the HTML tokenizer, and the
     // backslash keeps it inside the JS string literal.
-    expect(res.text).toContain("confirm('Archive What\\&#39;s new?')");
-    expect(res.text).not.toContain("confirm('Archive What's new?')");
+    expect(res.text).toContain("confirmOrSkip('Archive What\\&#39;s new?', event)");
+    expect(res.text).not.toContain("confirmOrSkip('Archive What's new?', event)");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "What's new-1.html"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -371,8 +371,8 @@ describe("Express server", () => {
 
     const res = await request(app).get("/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("confirm('Archive x\\&#39;);alert(1);(\\&#39;?')");
-    expect(res.text).not.toContain("confirm('Archive x');alert(1);");
+    expect(res.text).toContain("confirmOrSkip('Archive x\\&#39;);alert(1);(\\&#39;?', event)");
+    expect(res.text).not.toContain("confirmOrSkip('Archive x');alert(1);");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "x');alert(1);('-1.html"));
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
@@ -384,7 +384,7 @@ describe("Express server", () => {
 
     const res = await request(app).get("/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain("confirm('Delete it\\&#39;s-mine.html — it\\&#39;s-mine.html?')");
+    expect(res.text).toContain("confirmOrSkip('Delete it\\&#39;s-mine.html — it\\&#39;s-mine.html?', event)");
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "it's-mine.html"));
   });
@@ -527,7 +527,8 @@ describe("Express server", () => {
 
     const res = await request(app).get("/");
     expect(res.status).toBe(200);
-    expect(res.text).toContain('href="/delete-out-of-sync"');
+    expect(res.text).toContain('action="/delete-out-of-sync"');
+    expect(res.text).toContain("confirmOrSkip('Delete 1 out-of-sync snapshot?', event)");
   });
 
   it("hides out-of-sync removal button when every file is in sync", async () => {
@@ -536,7 +537,7 @@ describe("Express server", () => {
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
     const res = await request(app).get("/");
-    expect(res.text).not.toContain('href="/delete-out-of-sync"');
+    expect(res.text).not.toContain('action="/delete-out-of-sync"');
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
