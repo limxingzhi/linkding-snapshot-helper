@@ -153,6 +153,10 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
         : "";
     return `<tr class="${readClass}" style="border-bottom:1px solid ${Colors.bgLight}"><td style="padding:6px 8px;text-align:center;width:32px">${firstCell}</td><td style="padding:6px 12px;font-family:'Fira Code',monospace;font-size:13px">${bmLink}</td><td style="padding:6px 16px 6px 12px"><a href="${esc(f)}" target="_blank" style="color:${Colors.orange}">${esc(name)}</a></td><td style="padding:6px 16px 6px 12px">${domainCell}</td><td style="padding:6px 16px 6px 12px">${tags}</td></tr>`;
   }).join("\n");
+  const outOfSync = htmlFiles.filter((f) => !meta[f]);
+  const outOfSyncButton = isTrusted && outOfSync.length > 0
+    ? `<a href="${esc(basePath)}/delete-out-of-sync" class="btn" style="background:${Colors.orange};color:${Colors.bg}">Delete ${outOfSync.length}</a>`
+    : "";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -202,10 +206,13 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
       </table>
     </div>
   </div>
-  <footer style="max-width:960px;margin:0 auto;padding:0 24px 32px;font-family:'Fira Code',monospace;font-size:12px;color:${Colors.comment}">
-    <a href="${REPO_URL}" target="_blank" style="color:${Colors.comment}">GitHub</a>
-    <span style="margin:0 8px">|</span>
-    <span>version: ${esc(version)}</span>
+  <footer style="max-width:960px;margin:0 auto;padding:0 24px 32px;font-family:'Fira Code',monospace;font-size:12px;color:${Colors.comment};display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
+    <div>
+      <a href="${REPO_URL}" target="_blank" style="color:${Colors.fg}">GitHub</a>
+      <span style="margin:0 8px">|</span>
+      <span style="color:${Colors.fg}">version: ${esc(version)}</span>
+    </div>
+    ${outOfSyncButton}
   </footer>
   <script>
     let sortedOrderStateIsAsc = true;
@@ -388,6 +395,22 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
       fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
     }
     logger.info(`Deleted: ${file}`);
+    invalidateZipCache();
+    res.redirect(`${basePath}/`);
+  });
+
+  router.get("/delete-out-of-sync", trustCheck, (req: Request, res: Response) => {
+    if (!req.isTrusted) { res.status(403).type("text/plain").send("Forbidden\n"); return; }
+    const metaPath = path.join(snapshotDir, "meta.json");
+    const meta: MetaRecord = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
+    let removed = 0;
+    for (const file of listSnapshotFiles(snapshotDir)) {
+      if (meta[file]) continue;
+      fs.unlinkSync(path.join(snapshotDir, file));
+      removed++;
+      logger.info(`Deleted out-of-sync snapshot: ${file}`);
+    }
+    logger.info(`Removed ${removed} out-of-sync snapshot(s)`);
     invalidateZipCache();
     res.redirect(`${basePath}/`);
   });

@@ -522,6 +522,53 @@ describe("Express server", () => {
     expect(res.text).toContain('action="/delete"');
   });
 
+  it("shows out-of-sync removal button when out-of-sync files exist", async () => {
+    const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
+
+    const res = await request(app).get("/");
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('href="/delete-out-of-sync"');
+  });
+
+  it("hides out-of-sync removal button when every file is in sync", async () => {
+    const meta = { "test-page.html": { id: 1, tags: [], url: "https://example.com" } };
+    fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
+    const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
+
+    const res = await request(app).get("/");
+    expect(res.text).not.toContain('href="/delete-out-of-sync"');
+
+    fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
+  });
+
+  it("GET /delete-out-of-sync removes only files without a meta entry", async () => {
+    fs.writeFileSync(path.join(FIXTURE_DIR, "orphan.html"), "<html>x</html>");
+    const meta = { "test-page.html": { id: 1, tags: [], url: "https://example.com" } };
+    fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
+    const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
+
+    const res = await request(app).get("/delete-out-of-sync");
+    expect(res.status).toBe(302);
+    expect(res.headers["location"]).toBe("/");
+    expect(fs.existsSync(path.join(FIXTURE_DIR, "orphan.html"))).toBe(false);
+    expect(fs.existsSync(path.join(FIXTURE_DIR, "test-page.html"))).toBe(true);
+
+    fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
+  });
+
+  it("GET /delete-out-of-sync returns 403 for untrusted clients", async () => {
+    process.env.ADMIN_SUBNET = "100.64.0.0/10";
+    fs.writeFileSync(path.join(FIXTURE_DIR, "orphan.html"), "<html>x</html>");
+    const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
+
+    const res = await request(app).get("/delete-out-of-sync").set("X-Forwarded-For", "192.168.1.5");
+    expect(res.status).toBe(403);
+    expect(fs.existsSync(path.join(FIXTURE_DIR, "orphan.html"))).toBe(true);
+
+    fs.unlinkSync(path.join(FIXTURE_DIR, "orphan.html"));
+    delete process.env.ADMIN_SUBNET;
+  });
+
   it("skips concurrent sync when one is already in progress", async () => {
     let calls = 0;
     const slowSync = () => new Promise<[]>((r) => setTimeout(() => { calls++; r([]); }, 200));
