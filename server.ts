@@ -1,9 +1,7 @@
 import "dotenv/config";
-import express, { type Request, type Response, type NextFunction } from "express";
-import helmet from "helmet";
 import fs from "node:fs";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { Readable } from "node:stream";
 import { ZipArchive } from "archiver";
 import { sync, clean, parseSnapshotFilename } from "./sync";
 import { createLogger } from "./logger";
@@ -247,38 +245,120 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
 </html>`;
 }
 
-function buildZip(snapshotDir: string, files: string[], indexHtml: string): Promise<Buffer> {
+function buildZipToFile(snapshotDir: string, files: string[], indexHtml: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const archive = new ZipArchive({ zlib: { level: 9 } });
-    const pass = new PassThrough();
-    const chunks: Buffer[] = [];
-    archive.on("error", reject);
-    pass.on("error", reject);
-    pass.on("data", (chunk: Buffer) => chunks.push(chunk));
-    pass.on("end", () => resolve(Buffer.concat(chunks)));
-    archive.pipe(pass);
+    const out = fs.createWriteStream(dest);
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    archive.on("error", fail);
+    out.on("error", fail);
+    out.on("finish", () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+    archive.pipe(out);
     archive.append(indexHtml, { name: "index.html" });
     for (const f of files) {
       archive.file(path.join(snapshotDir, f), { name: f });
     }
-    void archive.finalize().catch(reject);
+    void archive.finalize().catch(fail);
   });
 }
 
 export type { CreateAppOptions } from "./types";
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "SAMEORIGIN",
+  "Strict-Transport-Security": "max-age=15552000; includeSubDomains",
+  "Referrer-Policy": "no-referrer",
+  "X-DNS-Prefetch-Control": "off",
+  "X-Download-Options": "noopen",
+  "X-Permitted-Cross-Domain-Policies": "none",
+  "Origin-Agent-Cluster": "?1",
+  "Cross-Origin-Embedder-Policy": "require-corp",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+};
+
+function secure(res: Response): Response {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.headers.set(name, value);
+  }
+  return res;
+}
+
+function json(status: number, body: unknown): Response {
+  return secure(new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  }));
+}
+
+function text(status: number, body: string): Response {
+  return secure(new Response(body, {
+    status,
+    headers: { "Content-Type": "text/plain" },
+  }));
+}
+
+function html(status: number, body: string): Response {
+  return secure(new Response(body, {
+    status,
+    headers: { "Content-Type": "text/html" },
+  }));
+}
+
+function redirect(location: string): Response {
+  return secure(new Response(null, {
+    status: 302,
+    headers: { Location: location },
+  }));
+}
+
+function notFound(): Response {
+  return secure(new Response("Not Found", {
+    status: 404,
+    headers: { "Content-Type": "text/plain" },
+  }));
+}
+
+function clientIp(req: Request): string | undefined {
+  const xff = req.headers.get("x-forwarded-for");
+  if (!xff) return undefined;
+  return xff.split(",")[0].trim();
+}
+
 export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiveBookmark }: CreateAppOptions) {
   const archiveFn: ArchiveBookmark = archiveBookmark || (async () => { throw new Error("Archive not configured"); });
-  const app = express();
   const basePath = normalizeBasePath(process.env.BASE_PATH);
   const linkdingDisplayUrl = (process.env.LINKDING_DISPLAY_URL || "").trim().replace(/\/+$/, "");
   const version = (process.env.APP_VERSION || "dev").trim() || "dev";
-  // Read the cache lifetime here so each app instance can be configured
-  // independently in tests and at startup.
   const snapshotCacheSeconds = readSnapshotCacheSeconds(process.env.SNAPSHOT_CACHE_SECONDS);
-  const router = express.Router();
+  const adminSubnet = (process.env.ADMIN_SUBNET || "").trim();
+  const isAdminIp = makeIsAdminIp(adminSubnet);
   let syncing = false;
   let zipCache: ZipCache | null = null;
+
+  // Remove zip cache files left behind by a previous process run.
+  try {
+    for (const f of fs.readdirSync(snapshotDir)) {
+      if (f.startsWith(".zip-cache-") && f.endsWith(".zip")) {
+        try { fs.rmSync(path.join(snapshotDir, f), { force: true }); } catch (_) { /* ignore */ }
+      }
+    }
+  } catch (_) { /* ignore */ }
+
+  function listSnapshotFiles(dir: string): string[] {
+    const names = fs.readdirSync(dir);
+    return names.filter((f) => f.endsWith(".html")).sort();
+  }
 
   function zipFileHash(): string {
     const files = listSnapshotFiles(snapshotDir);
@@ -292,183 +372,217 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
     return parts.join("|");
   }
 
-  function listSnapshotFiles(dir: string): string[] {
-    const names = fs.readdirSync(dir);
-    return names.filter((f) => f.endsWith(".html")).sort();
-  }
-
   function invalidateZipCache(): void {
-    zipCache = null;
+    if (zipCache) {
+      try { fs.rmSync(zipCache.filePath, { force: true }); } catch (_) { /* ignore */ }
+      zipCache = null;
+    }
   }
-  app.set("trust proxy", true);
-  app.use(helmet({ contentSecurityPolicy: false }));
-  app.use(express.urlencoded({ extended: false }));
 
-  const adminSubnet = (process.env.ADMIN_SUBNET || "").trim();
-  const isAdminIp = makeIsAdminIp(adminSubnet);
+  function serveSnapshotFile(filename: string): Response {
+    if (filename.includes("/") || filename.includes("..") || filename.includes("\\")) {
+      return notFound();
+    }
+    const filePath = path.join(snapshotDir, filename);
+    let stats;
+    try {
+      stats = fs.statSync(filePath);
+    } catch {
+      return notFound();
+    }
+    if (!stats.isFile()) return notFound();
+    const body = new Uint8Array(fs.readFileSync(filePath));
+    return secure(new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html",
+        "Cache-Control": `public, max-age=${snapshotCacheSeconds}`,
+      },
+    }));
+  }
 
-  const trustCheck = (req: Request, _res: Response, next: NextFunction): void => {
-    req.isTrusted = isAdminIp(req.ip);
-    next();
+  async function parseFileParam(req: Request): Promise<string | undefined> {
+    const params = new URLSearchParams(await req.text());
+    return params.get("file") ?? undefined;
+  }
+
+  function streamFile(filePath: string): ReadableStream<Uint8Array> {
+    // Open the fd eagerly so unlinking the cache file later (on invalidate or
+    // rebuild) cannot corrupt an in-flight response: the fd keeps reading the
+    // original inode after the path is removed.
+    const fd = fs.openSync(filePath, "r");
+    const nodeStream = fs.createReadStream(filePath, { fd, autoClose: true });
+    return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+  }
+
+  function zipResponse(filePath: string): Response {
+    return secure(new Response(streamFile(filePath), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="${zipFilename()}"`,
+      },
+    }));
+  }
+
+  const handler = async (req: Request): Promise<Response> => {
+    try {
+      const url = new URL(req.url);
+      const method = req.method;
+      const pathname = url.pathname;
+      const ip = clientIp(req);
+      const isTrusted = isAdminIp(ip);
+      const loggedIp = safeIp(ip);
+
+      logger.info(`${loggedIp} - ${method} ${pathname}`);
+      if (!isAdminIp(ip)) {
+        logger.toExternal(`${loggedIp} - ${method} ${pathname}`);
+      }
+
+      let routePath: string;
+      if (basePath) {
+        if (pathname === basePath) return redirect(`${basePath}/`);
+        if (!pathname.startsWith(`${basePath}/`)) return notFound();
+        routePath = pathname.slice(basePath.length);
+      } else {
+        routePath = pathname;
+      }
+
+      if (routePath.endsWith(".html") && (method === "GET" || method === "HEAD")) {
+        let filename: string;
+        try {
+          filename = decodeURIComponent(routePath.slice(1));
+        } catch {
+          return notFound();
+        }
+        return serveSnapshotFile(filename);
+      }
+
+      if (method === "GET" && routePath === "/") {
+        return html(200, renderIndex(snapshotDir, tag, isTrusted, basePath, linkdingDisplayUrl, version));
+      }
+
+      if (method === "GET" && routePath === "/download.zip") {
+        const hash = zipFileHash();
+        if (zipCache && zipCache.hash === hash && fs.existsSync(zipCache.filePath)) {
+          logger.info(`${loggedIp} - ZIP download served from cache (${zipCache.count} files)`);
+          return zipResponse(zipCache.filePath);
+        }
+        const files = listSnapshotFiles(snapshotDir);
+        logger.info(`${loggedIp} - ZIP download requested (${files.length} files)`);
+        const cachePath = path.join(snapshotDir, `.zip-cache-${Date.now()}-${process.pid}.zip`);
+        try {
+          await buildZipToFile(snapshotDir, files, renderIndex(snapshotDir, tag, false, basePath, linkdingDisplayUrl, version), cachePath);
+        } catch (err) {
+          try { fs.rmSync(cachePath, { force: true }); } catch (_) { /* ignore */ }
+          logger.error(`ZIP archive error: ${err instanceof Error ? err.message : String(err)}`);
+          return json(500, { error: { message: "ZIP creation failed" } });
+        }
+        const prev = zipCache;
+        zipCache = { filePath: cachePath, hash, count: files.length };
+        if (prev) {
+          try { fs.rmSync(prev.filePath, { force: true }); } catch (_) { /* ignore */ }
+        }
+        return zipResponse(cachePath);
+      }
+
+      if (method === "GET" && routePath === "/sync") {
+        if (!isTrusted) {
+          logger.info(`${loggedIp} - Sync denied (untrusted IP)`);
+          return text(403, "Forbidden\n");
+        }
+        if (syncing) {
+          logger.info(`${loggedIp} - Sync skipped (already in progress)`);
+          return redirect(`${basePath}/`);
+        }
+        syncing = true;
+        logger.info(`${loggedIp} - Sync triggered via HTTP`);
+        try {
+          await syncFn();
+          invalidateZipCache();
+          return redirect(`${basePath}/`);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Sync failed: ${msg}`);
+          return text(500, "Sync failed. Check server logs for details.\n");
+        } finally {
+          syncing = false;
+        }
+      }
+
+      if (method === "POST" && routePath === "/delete") {
+        if (!isTrusted) return text(403, "Forbidden\n");
+        const parsed = FileSchema.safeParse(await parseFileParam(req));
+        if (!parsed.success) return text(400, "Invalid filename\n");
+        const file = parsed.data;
+        const filePath = path.join(snapshotDir, file);
+        if (!fs.existsSync(filePath)) return text(404, "File not found\n");
+        fs.unlinkSync(filePath);
+        const metaPath = path.join(snapshotDir, "meta.json");
+        if (fs.existsSync(metaPath)) {
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+          delete meta[file];
+          fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+        }
+        logger.info(`Deleted: ${file}`);
+        invalidateZipCache();
+        return redirect(`${basePath}/`);
+      }
+
+      if (method === "GET" && routePath === "/delete-out-of-sync") {
+        if (!isTrusted) return text(403, "Forbidden\n");
+        const metaPath = path.join(snapshotDir, "meta.json");
+        const meta: MetaRecord = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
+        let removed = 0;
+        for (const file of listSnapshotFiles(snapshotDir)) {
+          if (meta[file]) continue;
+          fs.unlinkSync(path.join(snapshotDir, file));
+          removed++;
+          logger.info(`Deleted out-of-sync snapshot: ${file}`);
+        }
+        logger.info(`Removed ${removed} out-of-sync snapshot(s)`);
+        invalidateZipCache();
+        return redirect(`${basePath}/`);
+      }
+
+      if (method === "POST" && routePath === "/archive") {
+        if (!isTrusted) return text(403, "Forbidden\n");
+        const parsed = FileSchema.safeParse(await parseFileParam(req));
+        if (!parsed.success) return text(400, "Invalid filename\n");
+        const file = parsed.data;
+        const filePath = path.join(snapshotDir, file);
+        if (!fs.existsSync(filePath)) return text(404, "File not found\n");
+        const metaPath = path.join(snapshotDir, "meta.json");
+        let meta: MetaRecord = {};
+        if (fs.existsSync(metaPath)) {
+          try { meta = JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch { meta = {}; }
+        }
+        const entry = meta[file];
+        if (!entry || typeof entry.id !== "number") {
+          return text(404, "No bookmark metadata for file\n");
+        }
+        try {
+          await archiveFn(entry.id);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Archive failed for ${file}: ${msg}`);
+          return text(502, "Archive failed. Check server logs for details.\n");
+        }
+        entry.unread = false;
+        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+        logger.info(`Archived: ${file} (bookmark ${entry.id})`);
+        invalidateZipCache();
+        return redirect(`${basePath}/sync`);
+      }
+
+      return notFound();
+    } catch (err) {
+      logger.error(`Unhandled error: ${err instanceof Error ? err.message : String(err)}`);
+      return json(500, { error: { message: "Internal server error" } });
+    }
   };
 
-  app.use((req: Request, _res: Response, next: NextFunction): void => {
-    const ip = safeIp(req.ip);
-    logger.info(`${ip} - ${req.method} ${req.url}`);
-    if (!isAdminIp(req.ip)) {
-      logger.toExternal(`${ip} - ${req.method} ${req.url}`);
-    }
-    next();
-  });
-
-  // express.static adds Cache-Control: public, max-age=<seconds> to snapshot
-  // responses. The extension gate below keeps meta.json from being served.
-  const serveSnapshot = express.static(snapshotDir, { maxAge: snapshotCacheSeconds * 1000 });
-  router.use((req: Request, res: Response, next: NextFunction): void => {
-    if (req.path.endsWith(".html")) {
-      serveSnapshot(req, res, next);
-    } else {
-      next();
-    }
-  });
-
-  router.get("/", trustCheck, (req: Request, res: Response) => {
-    res.type("html").send(renderIndex(snapshotDir, tag, req.isTrusted!, basePath, linkdingDisplayUrl, version));
-  });
-
-  router.get("/download.zip", async (req: Request, res: Response) => {
-    const ip = safeIp(req.ip);
-    const hash = zipFileHash();
-    if (zipCache && zipCache.hash === hash) {
-      logger.info(`${ip} - ZIP download served from cache (${zipCache.count} files)`);
-      res.type("application/zip").attachment(zipFilename()).send(zipCache.buffer);
-      return;
-    }
-    const files = listSnapshotFiles(snapshotDir);
-    logger.info(`${ip} - ZIP download requested (${files.length} files)`);
-    let buffer: Buffer;
-    try {
-      buffer = await buildZip(snapshotDir, files, renderIndex(snapshotDir, tag, false, basePath, linkdingDisplayUrl, version));
-    } catch (err) {
-      logger.error(`ZIP archive error: ${err instanceof Error ? err.message : String(err)}`);
-      res.status(500).json({ error: { message: "ZIP creation failed" } });
-      return;
-    }
-    zipCache = { buffer, hash, count: files.length };
-    res.type("application/zip").attachment(zipFilename()).send(buffer);
-  });
-
-  router.get("/sync", trustCheck, async (req: Request, res: Response) => {
-    const ip = safeIp(req.ip);
-    if (!req.isTrusted) {
-      logger.info(`${ip} - Sync denied (untrusted IP)`);
-      res.status(403).type("text/plain").send("Forbidden\n");
-      return;
-    }
-    if (syncing) {
-      logger.info(`${ip} - Sync skipped (already in progress)`);
-      return res.redirect(`${basePath}/`);
-    }
-    syncing = true;
-    logger.info(`${ip} - Sync triggered via HTTP`);
-    try {
-      await syncFn();
-      invalidateZipCache();
-      res.redirect(`${basePath}/`);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      logger.error(`Sync failed: ${msg}`);
-      res.status(500).type("text/plain").send("Sync failed. Check server logs for details.\n");
-    } finally {
-      syncing = false;
-    }
-  });
-
-  router.post("/delete", trustCheck, (req: Request, res: Response) => {
-    if (!req.isTrusted) { res.status(403).type("text/plain").send("Forbidden\n"); return; }
-    const parsed = FileSchema.safeParse(req.body.file);
-    if (!parsed.success) { res.status(400).type("text/plain").send("Invalid filename\n"); return; }
-    const file = parsed.data;
-    const filePath = path.join(snapshotDir, file);
-    if (!fs.existsSync(filePath)) { res.status(404).type("text/plain").send("File not found\n"); return; }
-    fs.unlinkSync(filePath);
-    const metaPath = path.join(snapshotDir, "meta.json");
-    if (fs.existsSync(metaPath)) {
-      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      delete meta[file];
-      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-    }
-    logger.info(`Deleted: ${file}`);
-    invalidateZipCache();
-    res.redirect(`${basePath}/`);
-  });
-
-  router.get("/delete-out-of-sync", trustCheck, (req: Request, res: Response) => {
-    if (!req.isTrusted) { res.status(403).type("text/plain").send("Forbidden\n"); return; }
-    const metaPath = path.join(snapshotDir, "meta.json");
-    const meta: MetaRecord = fs.existsSync(metaPath) ? JSON.parse(fs.readFileSync(metaPath, "utf8")) : {};
-    let removed = 0;
-    for (const file of listSnapshotFiles(snapshotDir)) {
-      if (meta[file]) continue;
-      fs.unlinkSync(path.join(snapshotDir, file));
-      removed++;
-      logger.info(`Deleted out-of-sync snapshot: ${file}`);
-    }
-    logger.info(`Removed ${removed} out-of-sync snapshot(s)`);
-    invalidateZipCache();
-    res.redirect(`${basePath}/`);
-  });
-
-  router.post("/archive", trustCheck, async (req: Request, res: Response) => {
-    if (!req.isTrusted) { res.status(403).type("text/plain").send("Forbidden\n"); return; }
-    const parsed = FileSchema.safeParse(req.body.file);
-    if (!parsed.success) { res.status(400).type("text/plain").send("Invalid filename\n"); return; }
-    const file = parsed.data;
-    const filePath = path.join(snapshotDir, file);
-    if (!fs.existsSync(filePath)) { res.status(404).type("text/plain").send("File not found\n"); return; }
-    const metaPath = path.join(snapshotDir, "meta.json");
-    let meta: MetaRecord = {};
-    if (fs.existsSync(metaPath)) {
-      try { meta = JSON.parse(fs.readFileSync(metaPath, "utf8")); } catch { meta = {}; }
-    }
-    const entry = meta[file];
-    if (!entry || typeof entry.id !== "number") {
-      res.status(404).type("text/plain").send("No bookmark metadata for file\n");
-      return;
-    }
-    try {
-      await archiveFn(entry.id);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      logger.error(`Archive failed for ${file}: ${msg}`);
-      res.status(502).type("text/plain").send("Archive failed. Check server logs for details.\n");
-      return;
-    }
-    entry.unread = false;
-    fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-    logger.info(`Archived: ${file} (bookmark ${entry.id})`);
-    invalidateZipCache();
-    res.redirect(`${basePath}/sync`);
-  });
-
-  if (basePath) {
-    app.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.path === basePath) {
-        res.redirect(`${basePath}/`);
-        return;
-      }
-      next();
-    });
-  }
-
-  app.use(basePath || "/", router);
-
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    logger.error(`Unhandled error: ${err.message}`);
-    res.status(500).json({ error: { message: "Internal server error" } });
-  });
-
-  return app;
+  return handler;
 }
 
 function makeApiGet(base: string, token: string): ApiGet {
@@ -558,16 +672,18 @@ function main(): void {
     syncFn().catch((e: Error) => logger.error(`Startup sync failed: ${e.message}`));
   }
 
-  const app = createApp({ snapshotDir, syncFn, tag, logger, archiveBookmark });
-  const server = app.listen(port, "0.0.0.0", () => {
-    logger.info(`Serving snapshots on http://0.0.0.0:${port}${normalizeBasePath(process.env.BASE_PATH)}/`);
+  const handler = createApp({ snapshotDir, syncFn, tag, logger, archiveBookmark });
+  const server = Bun.serve({
+    port,
+    hostname: "0.0.0.0",
+    fetch: handler,
   });
+  logger.info(`Serving snapshots on http://0.0.0.0:${port}${normalizeBasePath(process.env.BASE_PATH)}/`);
   const shutdown = (signal: string): void => {
     logger.info(`Received ${signal}, shutting down`);
-    server.close(() => {
-      logger.info("Server closed");
-      process.exit(0);
-    });
+    server.stop();
+    logger.info("Server closed");
+    process.exit(0);
   };
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));

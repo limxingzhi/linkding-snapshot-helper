@@ -135,7 +135,7 @@ export interface CleanOptions {
 export type SyncFn = () => Promise<SyncLogEntry[]>;
 
 export interface ZipCache {
-  buffer: Buffer;
+  filePath: string;
   hash: string;
   count: number;
 }
@@ -146,14 +146,4 @@ export interface CreateAppOptions {
   tag?: string;
   logger: Logger;
   archiveBookmark?: ArchiveBookmark;
-}
-
-// ---- Express augmentation ----
-
-declare global {
-  namespace Express {
-    interface Request {
-      isTrusted?: boolean;
-    }
-  }
 }
