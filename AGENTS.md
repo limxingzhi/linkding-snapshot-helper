@@ -13,13 +13,13 @@ Express 5 server that syncs SingleFile snapshots from Linkding bookmarks and ser
 
 ```
 server.ts    → Express app + CLI entry point. Exports `createApp` for testing.
-sync.ts      → `sync()` and `clean()` — exports both for testing.
+sync.ts      → `sync()` — downloads/updates snapshots and writes meta.json.
 sanitize.ts  → `sanitize(title)` → safe filename
 logger.ts    → `createLogger(logDir)` → rotating file logger
 types.ts     → Shared TypeScript types (Logger, ApiGet, LinkdingBookmark, etc.)
 ```
 
-**Control flow**: `main()` reads env, creates logger + `apiGet`/`downloadFile` via `fetch` (writes downloads with `Bun.write`), runs `sync()` then `clean()` on start, then `createApp()` starts Express.
+**Control flow**: `main()` reads env, creates logger + `apiGet`/`downloadFile` via `fetch` (writes downloads with `Bun.write`), runs `sync()` on start, then `createApp()` starts Express.
 
 **DI for testing**: `createApp({ snapshotDir, syncFn, tag, logger })` and `sync({ base, snapshotDir, apiGet, downloadFile, tag, log })` — inject mocks instead of mocking network modules.
 
@@ -47,8 +47,7 @@ types.ts     → Shared TypeScript types (Logger, ApiGet, LinkdingBookmark, etc.
 - **Express 5** handles async rejections automatically — error middleware gets `(err, req, res, next)` but doesn't need `next(err)`.
 - **Sync mutex**: boolean `syncing` flag; concurrent `/sync` redirects to `/`.
 - **`unread` defaults to `true`** when absent from the API response.
-- **`clean()` also updates `unread`** on surviving entries by re-fetching bookmark data.
 - **Delete** only works for files **without** a meta entry (unlinked snapshots). Blocks `/` and `..`.
-- **Archive**: for trusted clients the read-dot renders as an archive button (hover shows "A"); `POST /archive` calls linkding's `POST /api/bookmarks/{id}/archive/` via injected `archiveBookmark`, flips `unread` to `false` in meta.json, and redirects to `/sync` so the page refreshes with post-archive state. Archived bookmarks leave the sync query, so their snapshot stops updating, but `clean()` also reads `/api/bookmarks/archived/` and keeps the file on disk.
+- **Archive**: for trusted clients the read-dot renders as an archive button (hover shows "A"); `POST /archive` calls linkding's `POST /api/bookmarks/{id}/archive/` via injected `archiveBookmark`, flips `unread` to `false` in meta.json, and redirects to `/sync` so the page refreshes with post-archive state. Archived bookmarks leave the sync query, so their snapshot stops updating, but `sync()` leaves the file on disk.
 - **`sanitize()`** strips `<>:"/\|?*`, collapses whitespace, trims dots/spaces, truncates to 200, defaults to `"untitled"`.
 - CSP is **intentionally disabled** — don't re-enable it.

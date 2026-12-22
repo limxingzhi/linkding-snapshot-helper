@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { ZipArchive } from "archiver";
-import { sync, clean, parseSnapshotFilename } from "./sync";
+import { sync, parseSnapshotFilename } from "./sync";
 import { createLogger } from "./logger";
 import type { SyncFn, ZipCache, ApiGet, DownloadFile, MetaRecord, ArchiveBookmark, CreateAppOptions } from "./types";
 import { z } from "zod";
@@ -657,15 +657,7 @@ function main(): void {
   const apiPost = makeApiPost(base, token);
   const archiveBookmark: ArchiveBookmark = (bookmarkId) => apiPost(`${base}/api/bookmarks/${bookmarkId}/archive/`);
 
-  const syncFn: SyncFn = async () => {
-    const entries = await sync({ base, snapshotDir, apiGet, downloadFile, tag, log: logger, delay });
-    try {
-      await clean({ base, snapshotDir, apiGet, tag, log: logger });
-    } catch (e) {
-      logger.warn(`Clean failed: ${e instanceof Error ? e.message : String(e)}`);
-    }
-    return entries;
-  };
+  const syncFn: SyncFn = () => sync({ base, snapshotDir, apiGet, downloadFile, tag, log: logger, delay });
 
   if (syncOnStart) {
     logger.info("Sync triggered on startup");

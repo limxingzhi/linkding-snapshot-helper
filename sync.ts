@@ -2,11 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { sanitize } from "./sanitize";
 import type {
-  ApiGet,
-  CleanOptions,
   LinkdingBookmark,
   Logger,
-  MetaEntry,
   MetaRecord,
   SyncLogEntry,
   SyncOptions,
@@ -14,7 +11,6 @@ import type {
 import {
   BookmarkListResponseSchema,
   AssetListResponseSchema,
-  MetaRecordSchema,
 } from "./types";
 
 const TRANSIENT_ERROR_CODES = new Set([
@@ -215,92 +211,4 @@ export async function sync({
   fs.writeFileSync(path.join(snapshotDir, "meta.json"), JSON.stringify(meta, null, 2));
 
   return log;
-}
-
-function readMeta(snapshotDir: string): MetaRecord {
-  const metaPath = path.join(snapshotDir, "meta.json");
-  if (fs.existsSync(metaPath)) {
-    return MetaRecordSchema.parse(JSON.parse(fs.readFileSync(metaPath, "utf8")));
-  }
-  return {};
-}
-
-async function fetchAllBookmarks(apiGet: ApiGet, startUrl: string): Promise<LinkdingBookmark[]> {
-  // Fetch all pages in parallel: the page count is known from the first response.
-  const bookmarks: LinkdingBookmark[] = [];
-  const first = BookmarkListResponseSchema.parse(await apiGet(startUrl));
-  bookmarks.push(...first.results);
-  const firstUrl = new URL(startUrl);
-  const limit = parseInt(firstUrl.searchParams.get("limit") || "100", 10);
-  const totalPages = Math.ceil(first.count / Math.max(1, limit));
-  const rest = await Promise.all(
-    Array.from({ length: Math.max(0, totalPages - 1) }, (_, k) => {
-      const pageUrl = new URL(startUrl);
-      pageUrl.searchParams.set("offset", String((k + 1) * limit));
-      return apiGet(pageUrl.toString());
-    }),
-  );
-  for (const page of rest) {
-    bookmarks.push(...BookmarkListResponseSchema.parse(page).results);
-  }
-  return bookmarks;
-}
-
-export async function clean({
-  base,
-  snapshotDir,
-  apiGet,
-  tag = "Offline",
-  log: logger,
-}: CleanOptions): Promise<{ removed: string[] }> {
-  fs.mkdirSync(snapshotDir, { recursive: true });
-  const allFiles = fs.readdirSync(snapshotDir);
-  const htmlFiles = allFiles.filter((f) => f.endsWith(".html"));
-
-  // Archived bookmarks are still linked to their local snapshot: the sync
-  // query no longer returns them, but archiving should not delete the copy.
-  const search = `?q=%23${encodeURIComponent(tag)}&limit=100`;
-  const [active, archived] = await Promise.all([
-    fetchAllBookmarks(apiGet, `${base}/api/bookmarks/${search}`),
-    fetchAllBookmarks(apiGet, `${base}/api/bookmarks/archived/${search}`),
-  ]);
-  const bookmarks = [...active, ...archived];
-
-  const activeIds = new Set(bookmarks.map((bm) => String(bm.id)));
-  const bookmarkMap: Record<string, LinkdingBookmark> = {};
-  for (const bm of bookmarks) {
-    bookmarkMap[String(bm.id)] = bm;
-  }
-  const removed: string[] = [];
-
-  // Remove orphan .html files
-  for (const f of htmlFiles) {
-    const parsed = parseSnapshotFilename(f);
-    if (!parsed || !activeIds.has(String(parsed.bookmarkId))) {
-      fs.unlinkSync(path.join(snapshotDir, f));
-      removed.push(f);
-      logger.info(`CLEAN: removed ${f}`);
-    }
-  }
-
-  const meta = readMeta(snapshotDir);
-  for (const f of removed) {
-    delete meta[f];
-  }
-  // Update unread in O(meta + bookmarks) instead of O(meta x bookmarks)
-  const metaById = new Map<number, MetaEntry[]>();
-  for (const entry of Object.values(meta)) {
-    const byId = metaById.get(entry.id) ?? [];
-    byId.push(entry);
-    metaById.set(entry.id, byId);
-  }
-  for (const bm of bookmarks) {
-    for (const entry of metaById.get(bm.id) ?? []) {
-      entry.unread = bm.unread !== false;
-    }
-  }
-  fs.writeFileSync(path.join(snapshotDir, "meta.json"), JSON.stringify(meta, null, 2));
-
-  logger.info(`Clean complete: ${removed.length} file(s) removed`);
-  return { removed };
 }
