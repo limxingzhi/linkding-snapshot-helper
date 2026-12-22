@@ -32,7 +32,7 @@ types.ts     → Shared TypeScript types (Logger, ApiGet, LinkdingBookmark, etc.
 - **One snapshot per bookmark**: after a successful download, any other file for the same bookmark id (older asset version or leftover from an earlier title) is removed, so only the newest copy survives. A failed download leaves the previous file untouched.
 - **Linkding API**: `Authorization: Token {token}`. Paginated via `next` links (`?q=%23{tag}&limit=100`).
 - **Helmet** with CSP disabled (snapshots load external resources).
-- **ZIP cache**: in-memory, keyed on filename+mtime hash. Invalidated after sync or delete.
+- **ZIP cache**: disk-backed (`.zip-cache-*.zip` in the snapshot dir), keyed on filename+mtime hash. Built by streaming `archiver` straight to disk and served by streaming the file back, so the whole zip is never held in RAM. Invalidated after sync or delete; stale files from a previous run are removed on startup.
 - **30s timeout** on API requests; **120s timeout** on snapshot downloads (`AbortSignal.timeout`).
 - **Transient error retry**: `sync()` retries apiGet/download calls on `ECONNRESET`/`ETIMEDOUT`/`EPIPE`/`ECONNREFUSED`/`ECONNABORTED`/timeouts/abort errors/`socket hang up` with exponential backoff (`retries`=2, `retryDelay`=1000ms base, both injectable via `SyncOptions`).
 

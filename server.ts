@@ -1,7 +1,7 @@
 import "dotenv/config";
 import fs from "node:fs";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { Readable } from "node:stream";
 import { ZipArchive } from "archiver";
 import { sync, clean, parseSnapshotFilename } from "./sync";
 import { createLogger } from "./logger";
@@ -245,21 +245,29 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
 </html>`;
 }
 
-function buildZip(snapshotDir: string, files: string[], indexHtml: string): Promise<Buffer> {
+function buildZipToFile(snapshotDir: string, files: string[], indexHtml: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const archive = new ZipArchive({ zlib: { level: 9 } });
-    const pass = new PassThrough();
-    const chunks: Buffer[] = [];
-    archive.on("error", reject);
-    pass.on("error", reject);
-    pass.on("data", (chunk: Buffer) => chunks.push(chunk));
-    pass.on("end", () => resolve(Buffer.concat(chunks)));
-    archive.pipe(pass);
+    const out = fs.createWriteStream(dest);
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+    archive.on("error", fail);
+    out.on("error", fail);
+    out.on("finish", () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+    archive.pipe(out);
     archive.append(indexHtml, { name: "index.html" });
     for (const f of files) {
       archive.file(path.join(snapshotDir, f), { name: f });
     }
-    void archive.finalize().catch(reject);
+    void archive.finalize().catch(fail);
   });
 }
 
@@ -338,6 +346,15 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
   let syncing = false;
   let zipCache: ZipCache | null = null;
 
+  // Remove zip cache files left behind by a previous process run.
+  try {
+    for (const f of fs.readdirSync(snapshotDir)) {
+      if (f.startsWith(".zip-cache-") && f.endsWith(".zip")) {
+        try { fs.rmSync(path.join(snapshotDir, f), { force: true }); } catch (_) { /* ignore */ }
+      }
+    }
+  } catch (_) { /* ignore */ }
+
   function listSnapshotFiles(dir: string): string[] {
     const names = fs.readdirSync(dir);
     return names.filter((f) => f.endsWith(".html")).sort();
@@ -356,7 +373,10 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
   }
 
   function invalidateZipCache(): void {
-    zipCache = null;
+    if (zipCache) {
+      try { fs.rmSync(zipCache.filePath, { force: true }); } catch (_) { /* ignore */ }
+      zipCache = null;
+    }
   }
 
   function serveSnapshotFile(filename: string): Response {
@@ -386,8 +406,17 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
     return params.get("file") ?? undefined;
   }
 
-  function zipResponse(buffer: Buffer): Response {
-    return secure(new Response(new Uint8Array(buffer), {
+  function streamFile(filePath: string): ReadableStream<Uint8Array> {
+    // Open the fd eagerly so unlinking the cache file later (on invalidate or
+    // rebuild) cannot corrupt an in-flight response: the fd keeps reading the
+    // original inode after the path is removed.
+    const fd = fs.openSync(filePath, "r");
+    const nodeStream = fs.createReadStream(filePath, { fd, autoClose: true });
+    return Readable.toWeb(nodeStream) as unknown as ReadableStream<Uint8Array>;
+  }
+
+  function zipResponse(filePath: string): Response {
+    return secure(new Response(streamFile(filePath), {
       status: 200,
       headers: {
         "Content-Type": "application/zip",
@@ -435,21 +464,26 @@ export function createApp({ snapshotDir, syncFn, tag = "Offline", logger, archiv
 
       if (method === "GET" && routePath === "/download.zip") {
         const hash = zipFileHash();
-        if (zipCache && zipCache.hash === hash) {
+        if (zipCache && zipCache.hash === hash && fs.existsSync(zipCache.filePath)) {
           logger.info(`${loggedIp} - ZIP download served from cache (${zipCache.count} files)`);
-          return zipResponse(zipCache.buffer);
+          return zipResponse(zipCache.filePath);
         }
         const files = listSnapshotFiles(snapshotDir);
         logger.info(`${loggedIp} - ZIP download requested (${files.length} files)`);
-        let buffer: Buffer;
+        const cachePath = path.join(snapshotDir, `.zip-cache-${Date.now()}-${process.pid}.zip`);
         try {
-          buffer = await buildZip(snapshotDir, files, renderIndex(snapshotDir, tag, false, basePath, linkdingDisplayUrl, version));
+          await buildZipToFile(snapshotDir, files, renderIndex(snapshotDir, tag, false, basePath, linkdingDisplayUrl, version), cachePath);
         } catch (err) {
+          try { fs.rmSync(cachePath, { force: true }); } catch (_) { /* ignore */ }
           logger.error(`ZIP archive error: ${err instanceof Error ? err.message : String(err)}`);
           return json(500, { error: { message: "ZIP creation failed" } });
         }
-        zipCache = { buffer, hash, count: files.length };
-        return zipResponse(buffer);
+        const prev = zipCache;
+        zipCache = { filePath: cachePath, hash, count: files.length };
+        if (prev) {
+          try { fs.rmSync(prev.filePath, { force: true }); } catch (_) { /* ignore */ }
+        }
+        return zipResponse(cachePath);
       }
 
       if (method === "GET" && routePath === "/sync") {

@@ -135,7 +135,7 @@ export interface CleanOptions {
 export type SyncFn = () => Promise<SyncLogEntry[]>;
 
 export interface ZipCache {
-  buffer: Buffer;
+  filePath: string;
   hash: string;
   count: number;
 }
