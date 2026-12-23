@@ -122,14 +122,6 @@ export interface SyncOptions {
   retryDelay?: number;
 }
 
-export interface CleanOptions {
-  base: string;
-  snapshotDir: string;
-  apiGet: ApiGet;
-  tag?: string;
-  log: Logger;
-}
-
 // ---- App / Server ----
 
 export type SyncFn = () => Promise<SyncLogEntry[]>;
