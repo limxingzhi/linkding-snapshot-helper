@@ -13,7 +13,7 @@ RUN bun x tsc --noEmit
 RUN bun compile --production ./server.ts --outfile /app/server
 
 
-FROM alpine:3.21
+FROM alpine:3.21 AS deploy
 
 ENV NODE_ENV=production
 ARG APP_VERSION=dev
