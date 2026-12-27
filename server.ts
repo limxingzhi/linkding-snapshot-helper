@@ -668,6 +668,7 @@ function main(): void {
   const server = Bun.serve({
     port,
     hostname: "0.0.0.0",
+    idleTimeout: 0,
     fetch: handler,
   });
   logger.info(`Serving snapshots on http://0.0.0.0:${port}${normalizeBasePath(process.env.BASE_PATH)}/`);
