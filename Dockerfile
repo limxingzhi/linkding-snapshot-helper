@@ -19,7 +19,7 @@ ENV NODE_ENV=production
 ARG APP_VERSION=dev
 ENV APP_VERSION=$APP_VERSION
 
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates libstdc++ \
     && addgroup -S app && adduser -S app -G app
 
 WORKDIR /app
