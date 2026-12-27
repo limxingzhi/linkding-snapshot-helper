@@ -110,7 +110,7 @@ Overrides are only used for display/linking in the index; Linkding is never modi
 ## Requirements
 
 - A Linkding instance with the [SingleFile extension](https://github.com/gildas-lormeau/SingleFile) configured to upload snapshots
-- Bun 1.2+
+- Bun 1.5+
 - Install dependencies: `bun install`
 
 ## License

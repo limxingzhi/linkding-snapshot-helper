@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM oven/bun:1-alpine AS build
+FROM oven/bun:1.5-alpine AS build
 
 WORKDIR /app
 
@@ -13,7 +13,7 @@ RUN bun x tsc --noEmit
 RUN rm -rf node_modules && bun install --frozen-lockfile --production
 
 
-FROM oven/bun:1-alpine AS deploy
+FROM oven/bun:1.5-alpine AS deploy
 
 ENV NODE_ENV=production
 ARG APP_VERSION=dev
