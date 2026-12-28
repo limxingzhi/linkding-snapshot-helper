@@ -152,8 +152,10 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
     return `<tr class="${readClass}" style="border-bottom:1px solid ${Colors.bgLight}"><td style="padding:6px 8px;text-align:center;width:32px">${firstCell}</td><td style="padding:6px 12px;font-family:'Fira Code',monospace;font-size:13px">${bmLink}</td><td style="padding:6px 16px 6px 12px"><a href="${esc(f)}" target="_blank" style="color:${Colors.orange}">${esc(name)}</a></td><td style="padding:6px 16px 6px 12px">${domainCell}</td><td style="padding:6px 16px 6px 12px">${tags}</td></tr>`;
   }).join("\n");
   const outOfSync = htmlFiles.filter((f) => !meta[f]);
-  const outOfSyncButton = isTrusted && outOfSync.length > 0
-    ? `<form method="GET" action="${esc(basePath)}/delete-out-of-sync" style="display:inline"><button type="submit" class="btn" title="Delete ${outOfSync.length} out-of-sync snapshot${outOfSync.length === 1 ? "" : "s"}&#10;Hold Alt/Option to skip confirmation" style="background:${Colors.orange};color:${Colors.bg}" onclick="return confirmOrSkip('Delete ${outOfSync.length} out-of-sync snapshot${outOfSync.length === 1 ? "" : "s"}?', event)">Delete ${outOfSync.length}</button></form>`
+  const outOfSyncLabel = `${outOfSync.length} out-of-sync snapshot${outOfSync.length === 1 ? "" : "s"}`;
+  const outOfSyncDisabled = outOfSync.length === 0;
+  const outOfSyncButton = isTrusted
+    ? `<form method="GET" action="${esc(basePath)}/delete-out-of-sync" style="display:inline"><button type="submit" class="btn" title="${outOfSyncDisabled ? "No out-of-sync snapshots" : `Delete ${outOfSyncLabel}&#10;Hold Alt/Option to skip confirmation`}" style="background:${outOfSyncDisabled ? Colors.bgLighter : Colors.orange};color:${outOfSyncDisabled ? Colors.comment : Colors.bg}"${outOfSyncDisabled ? " disabled" : ""} onclick="${outOfSyncDisabled ? "return false" : `return confirmOrSkip('Delete ${outOfSyncLabel}?', event)`}">Delete ${outOfSync.length}</button></form>`
     : "";
   return `<!DOCTYPE html>
 <html lang="en">
@@ -170,6 +172,8 @@ function renderIndex(snapshotDir: string, filterTag: string, isTrusted: boolean,
     a:hover { text-decoration:underline; }
     .btn { display:inline-block;padding:6px 14px;border-radius:4px;font-size:13px;font-family:'Inter',sans-serif;cursor:pointer;border:none;transition:opacity .15s; }
     .btn:hover { opacity:0.85;text-decoration:none; }
+    .btn:disabled { cursor:not-allowed;opacity:1; }
+    .btn:disabled:hover { opacity:1; }
     table { width:100%;border-collapse:collapse; }
     thead th { padding:8px 12px;text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:${Colors.comment};border-bottom:2px solid ${Colors.comment};font-weight:500; }
     tbody tr:hover { background:${Colors.bgLight}; }

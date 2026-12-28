@@ -557,13 +557,16 @@ describe("server", () => {
     expect(body).toContain("confirmOrSkip('Delete 1 out-of-sync snapshot?', event)");
   });
 
-  it("hides out-of-sync removal button when every file is in sync", async () => {
+  it("disables out-of-sync removal button when every file is in sync", async () => {
     const meta = { "test-page.html": { id: 1, tags: [], url: "https://example.com" } };
     fs.writeFileSync(path.join(FIXTURE_DIR, "meta.json"), JSON.stringify(meta));
     const app = createApp({ snapshotDir: FIXTURE_DIR, syncFn: async () => [], logger: silentLog });
 
     const res = await get(app, "/");
-    expect(await res.text()).not.toContain('action="/delete-out-of-sync"');
+    const body = await res.text();
+    expect(body).toContain('action="/delete-out-of-sync"');
+    expect(body).toContain('>Delete 0</button>');
+    expect(body).toMatch(/class="btn"[^>]*disabled/);
 
     fs.unlinkSync(path.join(FIXTURE_DIR, "meta.json"));
   });
